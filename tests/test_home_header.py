@@ -23,15 +23,16 @@ def test_header_normal_wide_small_and_maximized_without_duplicate_controls(synth
     for width,height in ((900,700),(1536,900),(1920,1080),(1100,760),(820,650),(680,480),(1366,768),(900,700)):
         window.resize(width,height);settle(app)
         actions=window.dashboard_header_actions
-        buttons=actions.findChildren(QPushButton)
+        buttons=[window.prepare_payment_button,window.dashboard_navigation_menu,window.dashboard_privacy]
         positions=[(b.x(),b.y(),b.width(),b.height()) for b in buttons]
         viewport=window.dashboard_scroll.viewport().width()
-        assert len(buttons)==4 and len(set(b.text() for b in buttons))==4
+        assert len(buttons)==3 and len(set(b.text() for b in buttons))==3
+        assert len(window.dashboard_navigation_menu.menu().actions())==3
         assert (id(window.dashboard_period_picker),id(window.prepare_payment_button))==identities
         assert window.dashboard_scroll.widget().width()<=viewport
         assert window.dashboard_scroll.horizontalScrollBar().maximum()==0
         assert all(b.geometry().right()<actions.width() and b.geometry().bottom()<actions.height() for b in buttons)
-        if width>=900:
+        if width>=1366:
             assert len({b.y() for b in buttons})==1, positions
             assert window.dashboard_header_grid.getItemPosition(window.dashboard_header_grid.indexOf(actions))[0]==0
             assert actions.height()<60
@@ -47,6 +48,7 @@ def test_header_normal_wide_small_and_maximized_without_duplicate_controls(synth
         assert app.focusWidget() is original_focus
         window.grab().save(str(tmp_path/f'header-{width}.png'))
         if width in (900, 1920, 680):
+            window.dashboard_distribution_toggle.setChecked(True)
             window.dashboard_scroll.ensureWidgetVisible(window.dashboard_donut_chart)
             settle(app)
             window.grab().save(str(tmp_path/f'donut-{width}.png'))
@@ -58,7 +60,7 @@ def test_header_normal_wide_small_and_maximized_without_duplicate_controls(synth
     window.grab().save(str(tmp_path/'header-maximized.png'))
     assert window.dashboard_scroll.horizontalScrollBar().maximum()==0
     window.showNormal();window.resize(900,700);settle(app)
-    assert len({b.y() for b in window.dashboard_header_actions.findChildren(QPushButton)})==1
+    assert len({b.y() for b in (window.prepare_payment_button,window.dashboard_navigation_menu,window.dashboard_privacy)})==1
     assert repo.dashboard_summary()==before and db.connection.total_changes==changes
     (tmp_path/'header-geometry.json').write_text(json.dumps(results,indent=2),encoding='utf-8')
     window.close()

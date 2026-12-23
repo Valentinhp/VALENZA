@@ -1,4 +1,5 @@
 import copy
+from PySide6.QtCore import QDate
 import pytest
 from PySide6.QtWidgets import QCheckBox,QDialog,QLabel,QPushButton
 from test_subscriptions import repository,subscription
@@ -9,13 +10,13 @@ from valenza.gui.cash_review import CashReviewDialog
 from valenza.gui.app import create_application,MainWindow
 
 
-def charged(repo,count=1):
+def charged(repo,count=1, *, charged_at=None):
     subscription(repo,allocations=[dict(user_id='owner',amount_cents=0),
         dict(user_id='mama',amount_cents=10001,surcharge_cents=500)])
     orders=[]
     for _ in range(count):
         current=repo.list_subscriptions()[0]
-        orders.append(repo.record_subscription_charge('sub',cycle_date=current['next_due'],charged_at=current['next_due']))
+        orders.append(repo.record_subscription_charge('sub',cycle_date=current['next_due'],charged_at=charged_at or current['next_due']))
     return orders
 
 
@@ -31,8 +32,10 @@ def protected(repo):
 
 
 def test_reduces_recorded_fees_and_full_count_preserving_partial_and_bank(repository):
-    orders=charged(repository,2);app=create_application([])
+    # Two cycles posted in the same count month.
+    orders=charged(repository,2,charged_at='2026-02-01');app=create_application([])
     dialog=CashReviewDialog(repository)
+    dialog.period.setDate(QDate(2026,2,1))
     rows={r['share']['order_id']:r for r in dialog.rows}
     rows[orders[0]]['checked'].setChecked(True)
     rows[orders[1]]['field'].setText('12.34')
@@ -190,6 +193,7 @@ def test_editor_removes_posted_fee_when_template_was_already_disabled(repository
     assert repository.list_collection_items()[0]['sale_cents']==10001
     assert repository.database.connection.execute('SELECT COUNT(*) FROM subscription_surcharge').fetchone()[0]==0
     cash=CashReviewDialog(repository)
+    cash.period.setDate(QDate(2026,1,1))
     row=cash.rows[0]
     assert row['reference']==10001
     row['checked'].setChecked(True)

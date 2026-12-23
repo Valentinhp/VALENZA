@@ -150,8 +150,9 @@ def test_orders_screen_refreshes_and_filters_cancelled_orders(application):
     assert window.orders_table.rowCount() == 1
     repository.cancel_order("gui-order", reason="Prueba GUI")
     window.data_changed.emit("orders")
+    window.order_filter.setCurrentIndex(window.order_filter.findData('ACTIVE'))
     assert window.orders_table.rowCount() == 0
-    window.order_filter.setCurrentIndex(1)
+    window.order_filter.setCurrentIndex(window.order_filter.findData('CANCELLED'))
     assert window.orders_table.rowCount() == 1
     assert window.orders_table.item(0, 7).text() == "Anulado"
     window.close()
@@ -215,12 +216,14 @@ def test_persistent_dashboard_uses_active_operations_and_keeps_bank_debt_separat
                      {"user_id":"j", "amount_cents":6000}))
     window.data_changed.emit("orders")
     assert amount(window.dashboard_receivables) == "$60.00 MXN"
-    assert amount(window.dashboard_debt) == "$80.00 MXN"
+    assert 'Por revisar' in amount(window.dashboard_debt)
+    assert window.dashboard_bank_payments.data['total_cents']==8000
     repository.record_receipt(payment_id="receipt", receivable_id="order:a:j",
         amount_cents=2000, received_at="2026-10-10")
     window.data_changed.emit("collections")
     assert amount(window.dashboard_receivables) == "$40.00 MXN"
-    assert amount(window.dashboard_debt) == "$80.00 MXN"
+    assert 'Por revisar' in amount(window.dashboard_debt)
+    assert window.dashboard_bank_payments.data['total_cents']==8000
     repository.cancel_user_payment("receipt", reason="Prueba")
     repository.cancel_order("a", reason="Prueba")
     window.data_changed.emit("orders")
@@ -291,14 +294,53 @@ def test_gui_operations_refresh_all_screens_and_preserve_unfinished_order(applic
     assert window.collection_items.item(0, 5).text() == "$15.00 MXN"
     assert window.cancel_order_button.isEnabled()
     window._cancel_selected_order()
+    window.order_filter.setCurrentIndex(window.order_filter.findData('ACTIVE'))
     assert window.orders_table.rowCount() == window.collection_items.rowCount() == 0
     assert window.cards_table.item(0, 4).text() == "$0.00 MXN"
-    window.order_filter.setCurrentIndex(1)
+    window.order_filter.setCurrentIndex(window.order_filter.findData('CANCELLED'))
     window.orders_table.selectRow(0)
     assert not window.cancel_order_button.isEnabled()
     assert not window.edit_order_button.isEnabled()
     assert window.collection_items.isColumnHidden(1)
     assert window.owner_people_table.isColumnHidden(0)
+    window.close()
+
+
+def test_permanent_delete_is_available_for_cancelled_orders(application, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    database = LocalDatabase.open(tmp_path / "delete-order.db", "synthetic-only")
+    database.migrate()
+    repository = FinanceRepository(database)
+    repository.add_person("owner", "Yo", is_owner=True)
+    repository.add_person("j", "J")
+    repository.add_institution("bank", "Banco")
+    repository.add_instrument("card", "bank", "Tarjeta", "CREDIT_CARD")
+    repository.create_order(
+        order_id="delete-me", ordered_at="2026-10-10", merchant="Pedido",
+        instrument_id="card", original_cents=10000, discount_cents=0,
+        charged_cents=10000,
+        allocations=(
+            {"user_id": "owner", "amount_cents": 0},
+            {"user_id": "j", "amount_cents": 10000},
+        ),
+    )
+    repository.cancel_order("delete-me", reason="Prueba sintética")
+    monkeypatch.setattr(MainWindow, "_show_information", lambda *args: None)
+    monkeypatch.setattr(MainWindow, "_show_error", lambda self, text: pytest.fail(text))
+    monkeypatch.setattr(
+        QMessageBox, "question",
+        lambda *args: QMessageBox.StandardButton.Yes,
+    )
+    window = MainWindow(database=database, test_mode=True)
+    window.order_filter.setCurrentIndex(window.order_filter.findData("ALL"))
+    window.orders_table.selectRow(0)
+    assert window.delete_order_button.isEnabled()
+
+    window._delete_selected_order()
+
+    assert repository.get_order("delete-me") is None
+    assert window.orders_table.rowCount() == 0
     window.close()
 
 
@@ -323,7 +365,7 @@ def test_edit_order_merchant_preserves_amounts_and_refreshes_collections(applica
     order = repository.get_order("a")
     assert order["merchant"] == "Corregido"
     assert order["charged_cents"] == order["receivables"][0]["sale_cents"] == 1000
-    assert window.collection_items.item(0, 2).text() == "Corregido"
+    assert window.collection_items.item(0, 2).text().splitlines()[0] == "Corregido"
     assert database.connection.execute("SELECT COUNT(*) FROM audit_event WHERE action = 'ORDER_MERCHANT_UPDATED'").fetchone()[0] == 1
     window.close()
 

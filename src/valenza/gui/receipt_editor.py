@@ -18,6 +18,9 @@ class ReceiptEditDialog(QDialog):
             self.amount.setReadOnly(True)
             note=QLabel('Abono global: puedes editar fecha y referencia. Para cambiar importe o reparto, anula el abono completo y registra el correcto.')
             note.setWordWrap(True);root.addWidget(note)
+        else:
+            note=QLabel('Si el importe corregido supera lo exigible de una compra MSI, el sobrante queda a favor; no cubre cuotas futuras automáticamente.')
+            note.setWordWrap(True);root.addWidget(note)
         actions=QHBoxLayout();cancel=QPushButton('Cancelar');cancel.clicked.connect(self.reject)
         save=QPushButton('Guardar cambios');save.clicked.connect(self.accept)
         actions.addWidget(cancel);actions.addWidget(save);root.addLayout(actions)

@@ -43,14 +43,14 @@ La interfaz comparte el sistema Warm Finance para controles, popups y diálogos.
 |:--|:--|
 | **🏠 Inicio** | Indicadores personales y familiares, compromisos por mes, distribución del pendiente, calendario MSI y resultado previsto, con explicaciones de periodos y desgloses. |
 | **👥 Usuarios** | Crear y editar personas, configurar al propietario y desactivar o reactivar personas conservando sus movimientos históricos. |
-| **🛍️ Pedidos** | Registrar compras por conceptos y responsables; revisar importaciones de compras y recargas de Mercado Pago antes de guardarlas. |
+| **🛍️ Pedidos** | Registrar compras por conceptos y responsables; revisar importaciones y saldar un pedido para una persona y un mes sin liquidar los demás. |
 | **↩️ Devoluciones y recompras** | Vincular reembolsos, sustituciones y compensaciones, con ajustes de reparto e historial auditable. |
-| **🤝 Cobros** | Consultar pendientes e historial, editar o anular abonos y realizar **abonos globales por persona** distribuidos entre varias cuentas. Consultar un abono y editarlo son acciones separadas. |
+| **🤝 Cobros** | Consultar pendientes e historial, editar o anular abonos y saldar a una sola persona por tarjeta y mes o a todas las personas del mes. Consultar un abono y editarlo son acciones separadas. |
 | **💳 Tarjetas** | Separar cargos, pagos bancarios reales, consultas de saldo, instrumentos y seguimiento de MSI; consultar la programación por vencimiento y comparar manualmente con el banco. |
 | **🔁 Suscripciones** | Crear, editar, pausar o cancelar previsiones en Valenza; registrar o vincular cargos reales, revisar recargos y eliminar definitivamente con vista previa y respaldo cifrado. |
 | **💵 Revisar efectivo** | Contar dinero de forma independiente, marcar pedidos y parciales, guardar cortes JSON o versiones dentro de la app, consultarlos y retomarlos. |
 | **🔎 Buscar** | Localizar personas, pedidos, compras históricas, tarjetas, abonos y pagos bancarios desde **Buscar · Ctrl+K**, sin mostrar importes en los resultados. |
-| **📄 Reportes PDF** | Generar estados de cuenta familiares con conceptos, participaciones, abonos y devoluciones diferenciados. |
+| **📄 Reportes PDF** | Generar el desglose de compras y cuotas del mes de corte seleccionado, usando el calendario propio de cada tarjeta. |
 | **⚙️ Configuración** | Configurar al propietario, crear y restaurar respaldos cifrados y ejecutar un diagnóstico de integridad. |
 
 ### Cobros consolidados, sin abrir cada pedido
@@ -127,13 +127,25 @@ Este es un **ejemplo ilustrativo**, no un registro incluido en la aplicación.
 
 Los meses sin intereses se gestionan con sus periodos y aplicaciones de pago. Se distinguen cuotas anteriores, actuales, futuras y periodos todavía no confirmados. **Un compromiso previsto no equivale por sí mismo a un cargo confirmado por el banco.**
 
-### Un mes seleccionado no convierte todos los saldos en históricos
+En el detalle de un pedido puedes **anularlo** conservando su historial o **eliminarlo definitivamente**. La eliminación borra de Valenza el pedido, sus cuotas MSI, devoluciones/recompras, aplicaciones de pagos y auditoría asociada. También elimina los abonos y pagos bancarios vinculados, incluso si se compartían con otros pedidos, por lo que sus saldos pueden cambiar. No modifica operaciones externas ni borra respaldos o archivos exportados.
 
-El selector **Mes de compromisos** de Inicio cambia la programación mensual, el calendario y la gráfica mensual. **Mi parte pendiente, Cobros familiares y Deuda total** son saldos actuales; descuentos y resultado personal previsto corresponden a las operaciones activas, no exclusivamente al mes seleccionado.
+### Un mes de corte, con futuros y anteriores separados
 
-**Compromisos del mes** de Inicio y la **programación mensual de Tarjetas** pueden diferir: Inicio atribuye al mes una parte de la deuda pendiente actual, separando cuotas futuras, anteriores y sin fecha; Tarjetas muestra lo programado para vencer antes de pagos y distingue las aplicaciones conocidas. Un pago sin asignar puede reducir la deuda total sin indicar qué mes cubre. Los desgloses explican estas diferencias: **no son importes que deban coincidir ni sumarse entre sí**.
+Inicio abre en el mes actual. El selector **Mes de corte** y sus flechas agrupan los cargos bancarios y los pendientes familiares por el corte de ese mes. La fecha límite de pago se conserva como referencia: una compra del 26 de octubre con corte el 23 de noviembre y límite el 3 de diciembre pertenece a noviembre. Cada compra conserva su calendario: los periodos anteriores se muestran por persona y mes, y las cuotas futuras permanecen separadas. Las vistas completas conservan sus saldos globales y no reconstruyen saldos históricos.
 
-Las consultas bancarias guardan una referencia manual con su tipo, fecha y alcance. Una **diferencia histórica** compara con la fotografía de Valenza al guardar la consulta, no con la deuda actual. Ninguna previsión sustituye el importe oficial que informa el banco.
+Inicio y Tarjetas comparten el mismo resumen por periodo: **banco pide, Valenza calcula, diferencia, pagado y faltante**. Al registrar un pago desde **Tarjetas**, se abre automáticamente la ventana para elegir qué compra o cuota cubre; también puedes abrirla después desde **Asignar pagos / origen del dinero**. Un pago sin asignar reduce la deuda total, pero requiere indicar qué compra o cuota cubre antes de calcular un pendiente mensual fiable. Las asignaciones pueden corregirse conservando el pago real y su auditoría. Para calcular cuánto falta aportar personalmente, identifica cuánto dinero familiar se utilizó en los pagos existentes.
+
+En **Inicio**, elige una tarjeta y el mes de corte y pulsa **Marcar todo como pagado**. Un clic registra el pago que ya hiciste y salda las cuentas personales y familiares de esa tarjeta y ese corte. Cuando aparece **Pagado**, terminaste. No repitas el pago en Tarjetas ni en Cobros. Si el banco y los cargos registrados no coinciden o hay importes sin identificar, revisa los movimientos en Tarjetas. Valenza funciona sin conexión y no transfiere dinero.
+
+En **Cobros**, elige tarjeta y mes. **Marcar pagado** en una fila cubre solo el saldo de esa persona para el corte elegido. **Añadir nota** guarda un recordatorio privado de ese corte, separado de los importes y del PDF. En **Ver detalle** puedes registrar un pago parcial, usar saldo a favor, adelantar una cuota o consultar el historial de esa persona. El botón al final de la lista salda la tarjeta y las cuentas que sigan pendientes en ese mes.
+
+En el detalle de **Pedidos**, **Saldar este pedido · persona y mes** permite elegir un solo pedido, persona y corte. El PDF de Inicio muestra las compras y cuotas del mes de corte seleccionado según el calendario de cada tarjeta.
+
+Las consultas bancarias conservan tipo, fecha, periodo y fotografía de sus registros. El **pago para no generar intereses** se compara con el pendiente identificado del mismo periodo. Solo se descuentan de esa referencia pagos nuevos aplicados al mes: reasignar un pago que ya existía al guardar la consulta no lo descuenta otra vez. Las comparaciones de deuda total conservan su alcance histórico. Ninguna estimación sustituye el estado de cuenta oficial.
+
+Las compras personales se muestran **sin reducir sus importes**. Al final del desglose completo aparece **total de compras − total de descuentos = total real a pagar**, seguido de los abonos y el pendiente. El indicador mensual de descuentos reconoce el ahorro completo en el corte de la compra, una sola vez incluso en MSI; no vuelve a restarlo de las cuotas bancarias. Los PDFs no aplican retroactivamente el calendario actual a compras anteriores: sin calendario histórico, el periodo queda por confirmar en lugar de sumarse al mes actual. Las cuotas familiares conservan el importe acordado.
+
+En Cobros puedes conservar sobrantes como **saldo a favor**, utilizarlos después sin registrar otro ingreso o adelantar una **cuota específica**. En Pedidos, filtra por persona, tarjeta, mes de corte y estado; los pagados siguen disponibles. Consulta la [guía del flujo mensual](docs/GUIA_MENSUAL.md).
 
 ---
 

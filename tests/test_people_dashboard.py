@@ -37,7 +37,7 @@ def test_person_pdf_matches_dashboard_and_receipts_are_independent(repository,tm
         from valenza.gui.app import format_money
         assert format_money(person['remaining_cents']) in text
         assert format_money(person['paid_cents']) in text
-        assert 'Te falta pagar' in text
+        assert ('Saldo antes de descuentos personales' if person['is_owner'] else 'Saldo total pendiente') in text
         if person['id']=='mama':
             assert 'Cambio por devolución' not in text and '$56.58 MXN' not in text
     assert repository.dashboard_summary()['institutional_balance_cents']==before-1000

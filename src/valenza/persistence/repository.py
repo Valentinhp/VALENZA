@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from valenza.finance.models import AllocationMethod, ProductLine, RefundEvent
 from valenza.finance.rules import allocate_line_shares, validate_refund_event
+from valenza.finance.installment_projection import person_installment_amounts
 
 from .database import LocalDatabase
 
@@ -614,9 +615,24 @@ class FinanceRepository:
                                cost_cents=benefit['effective_purchase_cost_cents'], result_cents=benefit['expected_result_cents']))
         return result
 
+    def refund_difference_cents(self, order_id, user_id):
+        row = self.database.connection.execute('''SELECT COALESCE(SUM(
+            a.final_cents + COALESCE(x.delta_cents,0)),0)
+            FROM imported_product_refund f JOIN product_refund_adjustment a ON a.refund_id=f.id
+            JOIN person p ON p.id=a.user_id JOIN order_record o ON o.id=f.order_id
+            LEFT JOIN product_refund_repurchase l ON l.refund_id=f.id
+            LEFT JOIN product_repurchase_adjustment x ON x.refund_id=f.id AND x.order_id=f.order_id AND x.user_id=a.user_id
+            WHERE f.order_id=? AND a.user_id=? AND f.status='ACCREDITED' AND o.order_status='ACTIVE'
+            AND (l.refund_id IS NULL OR (p.is_owner=1 AND a.original_cents=0))''', (order_id, user_id)).fetchone()
+        return int(row[0])
+
     def upcoming_obligations(self, *, participations=None):
         """Forecasts only. MSI family forecasts are a breakdown of existing debt."""
         shares = self.list_collection_items() if participations is None else participations
+        from .collection_reconciliation import undistributed_applications
+        residual_paid = undistributed_applications(self)
+        from .receipt_destinations import installment_destinations
+        destinations = installment_destinations(self)
         result = []
         for row in self.database.connection.execute('SELECT s.id,s.name,s.next_due,s.instrument_id,p.alias,a.user_id,a.amount_cents,a.surcharge_cents FROM subscription s JOIN subscription_allocation a ON a.subscription_id=s.id JOIN payment_instrument p ON p.id=s.instrument_id WHERE s.status=\'ACTIVE\''):
             amount = row['amount_cents'] + row['surcharge_cents']
@@ -626,19 +642,29 @@ class FinanceRepository:
                     amount_cents=amount,included_in_pending=False))
         plans = self.database.connection.execute('SELECT f.*,o.merchant,p.alias FROM financing_plan f JOIN order_record o ON o.id=f.order_id JOIN payment_instrument p ON p.id=f.instrument_id WHERE o.order_status=\'ACTIVE\'').fetchall()
         for plan in plans:
-            installments = self.database.connection.execute('SELECT id,number,due_date FROM installment WHERE plan_id=? ORDER BY number', (plan['id'],)).fetchall()
+            installments = self.database.connection.execute('SELECT id,number,due_date,principal_cents,interest_cents FROM installment WHERE plan_id=? ORDER BY number', (plan['id'],)).fetchall()
+            allocations = self.database.connection.execute('SELECT user_id,amount_cents FROM order_allocation WHERE order_id=? ORDER BY user_id', (plan['order_id'],)).fetchall()
             for share in shares:
                 if share.get('order_id') != plan['order_id'] or share['sale_cents'] <= 0:
                     continue
-                each,residual = divmod(share['sale_cents'],len(installments))
-                paid = share['paid_cents']
+                product_total = share['sale_cents'] - self.refund_difference_cents(plan['order_id'], share['user_id'])
+                if share['participant_role'] in ('FAMILY','PERSONAL'):
+                    # Purchases retain their gross responsibility. Owner
+                    # discounts are shown once in the separate final summary.
+                    from valenza.finance.installment_projection import split_cents
+                    amounts = split_cents(max(0, product_total-residual_paid.get(share.get('receivable_id'),0)), [1] * len(installments))
+                else:
+                    amounts = person_installment_amounts(installments, allocations, share['user_id'], product_total)
+                targets = destinations.get(share.get('receivable_id'), {})
+                paid = max(0,share['paid_cents'] - residual_paid.get(share.get('receivable_id'),0)-sum(targets.values()))
                 for index,item in enumerate(installments):
-                    amount = each + (index < residual)
+                    amount = max(0,amounts[index]-targets.get(item['id'],0))
                     used = min(paid,amount); paid -= used; amount -= used
                     if amount:
-                        result.append(dict(kind='MSI',source_id=plan['order_id'],description=f"{plan['merchant']} · cuota {item['number']}/{len(installments)}",
+                        from .bank_periods import installment_cut
+                        result.append(dict(kind='MSI',source_id=plan['order_id'],period_date=installment_cut(self.database.connection,plan['order_id'],item['due_date']),description=f"{plan['merchant']} · cuota {item['number']}/{len(installments)}",
                             due_date=item['due_date'],instrument_id=plan['instrument_id'],alias=plan['alias'],user_id=share['user_id'],
-                            amount_cents=amount,included_in_pending=True))
+                            amount_cents=amount,included_in_pending=True,installment_id=item['id'],receivable_id=share['receivable_id']))
         return sorted(result,key=lambda r:(r['due_date'] is None,r['due_date'] or '',r['description'],r['user_id']))
 
     def people_debt_summary(self):
@@ -652,6 +678,8 @@ class FinanceRepository:
             first_date = msi[0]['due_date'] if msi else None
             result.append(dict(person,user_id=person['id'],assigned_cents=sum(s['sale_cents'] for s in assigned),
                 paid_cents=sum(s['paid_cents'] for s in assigned),remaining_cents=sum(s['remaining_cents'] for s in assigned),
+                cash_credit_cents=sum(r['credit_cents'] for r in self.person_unapplied_receipts(person['id'])),
+                received_cents=self.database.connection.execute("SELECT COALESCE(SUM(amount_cents),0) FROM user_payment WHERE user_id=? AND payment_status='ACTIVE'",(person['id'],)).fetchone()[0],
                 subscription_forecast_cents=sum(f['amount_cents'] for f in planned if f['kind']=='SUBSCRIPTION'),
                 next_msi_cents=sum(f['amount_cents'] for f in msi if f['due_date']==first_date),next_msi_date=first_date))
         return result
@@ -671,7 +699,9 @@ class FinanceRepository:
                        and f['source_id']==share.get('order_id') and f['user_id']==share['user_id']]
             totals = month_totals(entries, today)
             if not is_msi:
-                totals['current_cents'] = share['remaining_cents']
+                from .collection_periods import participation_cut
+                cut=participation_cut(self,share)
+                totals = month_totals([dict(period_date=cut, amount_cents=max(0,share['remaining_cents']))], today)
             result[share['receivable_id']] = dict(totals, is_msi=is_msi, total_cents=share['remaining_cents'])
         return result
 
@@ -707,13 +737,14 @@ class FinanceRepository:
                     concepts.append(dict(description='Recargo de suscripción acordado',amount_cents=fee['amount_cents']))
             elif item.get('purchase_id'):
                 concepts = [dict(r) for r in self.database.connection.execute('SELECT p.description,SUM(a.share_cents) AS amount_cents FROM purchase_product p JOIN purchase_allocation a ON a.product_id=p.id WHERE p.purchase_id=? AND a.user_id=? GROUP BY p.id', (item['purchase_id'], user_id))]
-            receipts = [dict(r) for r in self.database.connection.execute('SELECT u.id AS payment_id,u.received_at,a.amount_cents FROM receipt_application a JOIN user_payment u ON u.id=a.payment_id WHERE a.receivable_id=? AND a.application_status=\'ACTIVE\' AND u.payment_status=\'ACTIVE\' ORDER BY u.received_at', (item['receivable_id'],))]
+            receipts = [dict(r) for r in self.database.connection.execute('SELECT u.id AS payment_id,u.received_at,a.amount_cents,u.amount_cents receipt_total_cents FROM receipt_application a JOIN user_payment u ON u.id=a.payment_id WHERE a.receivable_id=? AND a.application_status=\'ACTIVE\' AND u.payment_status=\'ACTIVE\' ORDER BY u.received_at', (item['receivable_id'],))]
             rows.append(dict(item, concepts=concepts, receipts=receipts,
                              concept_adjustment_cents=int(item['sale_cents'])-sum(c['amount_cents'] for c in concepts) if concepts else 0,
                              financial_detail=None if not order else dict(original_cents=order['original_cents'],discount_cents=order['discount_cents'],charged_cents=order['charged_cents'],
                              purchase_mode=order['purchase_mode'],refunds=self.list_product_refunds(order['id']),
                              subscription=self.database.connection.execute('SELECT s.name FROM subscription_charge c JOIN subscription s ON s.id=c.subscription_id WHERE c.order_id=?',(order['id'],)).fetchone())))
-        return dict(person=person['name'], is_owner=bool(person['is_owner']), rows=rows, forecasts=[f for f in self.upcoming_obligations() if f['user_id']==user_id],
+        return dict(user_id=user_id, person=person['name'], is_owner=bool(person['is_owner']), rows=rows, forecasts=[f for f in self.upcoming_obligations() if f['user_id']==user_id],
+                    unapplied_receipts=self.person_unapplied_receipts(user_id),
                     assigned_cents=sum(int(r['sale_cents']) for r in rows),
                     paid_cents=sum(int(r['paid_cents']) for r in rows),
                     remaining_cents=sum(int(r['remaining_cents']) for r in rows))
@@ -991,6 +1022,8 @@ class FinanceRepository:
         product_refunds: tuple[dict[str, object], ...] = (),
         concepts: list[dict] | None = None,
         _connection=None,
+        review_calendar=False, calendar_exception_reason=None,
+        title: str = "",
     ) -> None:
         if not merchant.strip():
             raise ValueError("El comercio es obligatorio.")
@@ -1019,12 +1052,18 @@ class FinanceRepository:
         if not allocations:
             raise ValueError("El pedido requiere al menos una asignación, incluida Yo.")
         with (self.database.transaction() if _connection is None else nullcontext(_connection)) as connection:
+            calendar_problems = []
+            if review_calendar and purchase_mode == 'MSI':
+                from .msi_date_review import validate_review
+                calendar_problems = validate_review(self,instrument_id,ordered_at,financing_specs or (),calendar_exception_reason)
             if import_evidence is not None:
                 from valenza.ocr.order_import import validate
                 if validate(import_evidence) != original_cents or import_evidence['discount'] != discount_cents or import_evidence['charged'] != charged_cents:
                     raise ValueError('Los importes del pedido no coinciden con la vista previa.')
                 if self.find_import_duplicates(import_evidence) and not allow_duplicate:
                     raise ValueError('Posible comprobante duplicado; confirma explícitamente.')
+                if purchase_mode == 'MSI' and sum(r['amount_cents'] for r in product_refunds) != import_evidence['refund']:
+                    raise ValueError('Asigna la devolución del PDF a sus productos y confirma si está pendiente o acreditada antes de guardar el MSI.')
             instrument = connection.execute(
                 "SELECT id FROM payment_instrument WHERE id = ? AND active = 1",
                 (instrument_id,),
@@ -1149,18 +1188,24 @@ class FinanceRepository:
                 entity_type="order",
             )
 
+            if title.strip():
+                self._insert_person_audit(connection, order_id, 'ORDER_TITLE', actor,
+                                          None, {'title': title.strip()}, entity_type='order')
             if import_evidence is not None:
                 self._insert_person_audit(connection, order_id, 'PDF_IMPORTED', actor,
                                           None, import_evidence, entity_type='order')
             if concepts is not None:
                 self._insert_person_audit(connection, order_id, 'MANUAL_CONCEPTS_SAVED', actor,
                                           None, concepts, entity_type='order')
+            if calendar_problems:
+                from .msi_date_review import audit_exception
+                audit_exception(self,connection,order_id,instrument_id,financing_specs,calendar_exception_reason,calendar_problems,actor)
             if product_refunds:
-                if import_evidence is None or purchase_mode != 'CASH':
-                    raise ValueError('Las devoluciones por producto requieren un pedido importado de contado.')
+                if import_evidence is None:
+                    raise ValueError('Las devoluciones por producto requieren evidencia del pedido importado.')
                 self._insert_product_refunds(connection, order_id, import_evidence, product_refunds, actor)
 
-    def _insert_product_refunds(self, connection, order_id, evidence, refunds, actor):
+    def _insert_product_refunds(self, connection, order_id, evidence, refunds, actor, *, replacement_id=None):
         """Parte de create_order: no abre ni confirma otra transacción."""
         source_key = ('mercado_pago:' + str(evidence['number']).strip() if evidence.get('number')
                       else evidence.get('fingerprint'))
@@ -1221,7 +1266,7 @@ class FinanceRepository:
             accredited = self._parse_iso_date(proposed.get('accredited_at'), 'La fecha de acreditación')
             if (status == 'ACCREDITED' and accredited is None) or (status == 'PENDING' and accredited is not None):
                 raise ValueError('La acreditación requiere su fecha real; un reembolso pendiente no debe tenerla.')
-            refund_id = str(uuid4())
+            refund_id = replacement_id or str(uuid4())
             validate_refund_event(RefundEvent(refund_id, order_id, str(index), amount, amount,
                 amount if status == 'ACCREDITED' else None, None, None, status,
                 datetime.now(timezone.utc).isoformat(), source_key))
@@ -1250,6 +1295,29 @@ class FinanceRepository:
             if repurchase:
                 self._register_refund_repurchase(connection, refund_id,
                     {**repurchase, 'final_allocations': proposed['final_allocations']}, actor)
+
+    def register_product_refund(self, order_id, proposal, *, actor='desktop'):
+        """Register a later return without rewriting the original receipt or charge."""
+        with self.database.transaction() as connection:
+            order = self.get_order(order_id)
+            if not order or order['order_status'] != 'ACTIVE':
+                raise ValueError('Selecciona un pedido activo.')
+            concepts = self.editable_order_concepts(order)
+            evidence = order['import_evidence'] or {}
+            sources = evidence.get('products', [])
+            products = [dict(description=c['description'], quantity=1, unit=c['amount_cents'],
+                             allocations=dict(c['allocations']),
+                             source_index=sources[i].get('source_index', i) if i < len(sources) else i)
+                        for i, c in enumerate(concepts)]
+            existing = order['product_refunds']
+            if any(r['product_index'] == proposal['product_index'] for r in existing):
+                raise ValueError('Este producto ya tiene una devolución registrada.')
+            if connection.execute('SELECT 1 FROM product_refund_repurchase WHERE order_id=?', (order_id,)).fetchone():
+                raise ValueError('Registra la devolución desde la compra original vinculada.')
+            snapshot = dict(evidence, products=products,
+                            fingerprint=evidence.get('fingerprint') or 'saved-order:' + order_id,
+                            refund=proposal['amount_cents'])
+            self._insert_product_refunds(connection, order_id, snapshot, [proposal], actor)
 
     def register_refund_repurchase(self, refund_id, proposal, *, actor='desktop'):
         with self.database.transaction() as connection:
@@ -1386,7 +1454,7 @@ class FinanceRepository:
                  'repurchase_order_id': source['repurchase_order_id'], 'pending_cents': required}, entity_type='refund')
 
     def _insert_refund_movement(self, connection, refund_id, destination_id, accredited_at, amount, description):
-        movement_id = f'refund:{refund_id}'
+        movement_id = f'refund:{refund_id}:{uuid4()}'
         self._insert_institution_movement(connection, movement_id, destination_id, accredited_at,
                                           'REFUND', amount, description, movement_id)
         connection.execute("UPDATE institution_movement SET status = 'ACCEPTED' WHERE id = ?", (movement_id,))
@@ -1432,6 +1500,55 @@ class FinanceRepository:
                     adjustment['effective_final_cents'] = adjustment['final_cents'] + revisions.get(adjustment['user_id'], 0)
             result.append(item)
         return result
+
+    def _remove_refund_effects(self, connection, refund_id, actor):
+        refund = connection.execute('''SELECT f.*, o.order_status FROM imported_product_refund f
+            JOIN order_record o ON o.id=f.order_id WHERE f.id=?''', (refund_id,)).fetchone()
+        if not refund or refund['order_status'] != 'ACTIVE':
+            raise ValueError('Selecciona una devolución de un pedido activo.')
+        if connection.execute('''SELECT 1 FROM receipt_application a JOIN receivable r ON r.id=a.receivable_id
+            JOIN user_payment p ON p.id=a.payment_id WHERE r.order_id=?
+            AND a.application_status='ACTIVE' AND p.payment_status='ACTIVE' LIMIT 1''', (refund['order_id'],)).fetchone():
+            raise ValueError('Revierte los abonos del pedido antes de modificar su devolución.')
+        linked = connection.execute('SELECT order_id FROM product_refund_repurchase WHERE refund_id=?', (refund_id,)).fetchone()
+        if linked:
+            self._cancel_order_record(connection, linked['order_id'], 'Reversión de devolución vinculada', actor)
+            connection.execute('DELETE FROM product_repurchase_adjustment WHERE refund_id=?', (refund_id,))
+            connection.execute('DELETE FROM product_refund_repurchase WHERE refund_id=?', (refund_id,))
+        if refund['movement_id']:
+            connection.execute("UPDATE institution_movement SET status='REJECTED' WHERE id=?", (refund['movement_id'],))
+        connection.execute('DELETE FROM product_refund_adjustment WHERE refund_id=?', (refund_id,))
+        connection.execute('DELETE FROM imported_product_refund WHERE id=?', (refund_id,))
+        return dict(refund)
+
+    def delete_product_refund(self, refund_id, *, actor='desktop'):
+        with self.database.transaction() as connection:
+            before = self._remove_refund_effects(connection, refund_id, actor)
+            self._insert_person_audit(connection, refund_id, 'PRODUCT_REFUND_DELETED', actor,
+                before, {'reversed': True}, entity_type='refund')
+
+    def update_product_refund(self, refund_id, proposal, *, actor='desktop'):
+        with self.database.transaction() as connection:
+            before = connection.execute('SELECT * FROM imported_product_refund WHERE id=?', (refund_id,)).fetchone()
+            if before is None:
+                raise ValueError('La devolución ya no existe.')
+            if connection.execute('SELECT 1 FROM product_refund_repurchase WHERE refund_id=?', (refund_id,)).fetchone():
+                raise ValueError('Esta devolución tiene una recompra. Elimina primero la devolución y su recompra vinculada, y vuelve a registrarla.')
+            order = self.get_order(before['order_id'])
+            concepts = self.editable_order_concepts(order)
+            evidence = dict(order['import_evidence'] or {})
+            sources = evidence.get('products', [])
+            evidence['products'] = [dict(description=c['description'], quantity=1, unit=c['amount_cents'],
+                allocations=dict(c['allocations']), source_index=sources[i].get('source_index', i) if i < len(sources) else i)
+                for i, c in enumerate(concepts)]
+            if proposal['product_index'] != before['product_index']:
+                raise ValueError('Para cambiar de producto, elimina esta devolución y registra la correcta.')
+            evidence['fingerprint'] = evidence.get('fingerprint') or 'saved-order:' + order['id']
+            evidence['refund'] = proposal['amount_cents']
+            snapshot = self._remove_refund_effects(connection, refund_id, actor)
+            self._insert_product_refunds(connection, order['id'], evidence, [proposal], actor, replacement_id=refund_id)
+            self._insert_person_audit(connection, refund_id, 'PRODUCT_REFUND_EDITED', actor,
+                snapshot, proposal, entity_type='refund')
 
     def confirm_product_refund(self, refund_id, accredited_at, *, actor='desktop'):
         accredited = self._parse_iso_date(accredited_at, 'La fecha de acreditación')
@@ -1482,13 +1599,54 @@ class FinanceRepository:
             SELECT id, ordered_at, merchant, instrument_id, original_cents,
                    discount_cents, charged_cents, total_to_recover_cents, owner_cents,
                    purchase_mode, order_status, cancelled_at, cancelled_by,
-                   cancellation_reason
-            FROM order_record {condition}
+                   cancellation_reason, COALESCE(t.title, '') AS title
+            FROM order_record LEFT JOIN (
+                SELECT entity_id, json_extract(new_value, '$.title') title, MAX(rowid) latest
+                FROM audit_event WHERE action='ORDER_TITLE' GROUP BY entity_id
+            ) t ON t.entity_id=order_record.id {condition}
             ORDER BY ordered_at DESC, id DESC
             """,
             parameters,
         ).fetchall()
         return [dict(row) for row in rows]
+
+    def update_order_date(self, order_id: str, ordered_at: str, *, actor: str = "desktop") -> None:
+        try:
+            ordered_at = date.fromisoformat(ordered_at).isoformat()
+        except (TypeError, ValueError):
+            raise ValueError("Indica una fecha de compra válida.") from None
+        with self.database.transaction() as connection:
+            order = connection.execute(
+                "SELECT ordered_at, order_status FROM order_record WHERE id = ?", (order_id,)
+            ).fetchone()
+            if order is None or order["order_status"] != "ACTIVE":
+                raise ValueError("Selecciona un pedido activo para editar la fecha.")
+            if order["ordered_at"] == ordered_at:
+                return
+            connection.execute("UPDATE order_record SET ordered_at = ? WHERE id = ?", (ordered_at, order_id))
+            self._insert_person_audit(connection, order_id, "ORDER_DATE_UPDATED", actor,
+                                      {"ordered_at": order["ordered_at"]}, {"ordered_at": ordered_at},
+                                      entity_type="order")
+
+    @staticmethod
+    def _order_title(connection, order_id):
+        row = connection.execute(
+            "SELECT new_value FROM audit_event WHERE entity_id=? AND action='ORDER_TITLE' ORDER BY rowid DESC LIMIT 1",
+            (order_id,)).fetchone()
+        return json.loads(row[0])['title'] if row else ''
+
+    def update_order_title(self, order_id, title, *, actor='desktop'):
+        title = title.strip()
+        if not title:
+            raise ValueError('Elige o escribe un título para el pedido.')
+        with self.database.transaction() as connection:
+            if not connection.execute("SELECT 1 FROM order_record WHERE id=? AND order_status='ACTIVE'",
+                                      (order_id,)).fetchone():
+                raise ValueError('Selecciona un pedido activo.')
+            previous = self._order_title(connection, order_id)
+            if title != previous:
+                self._insert_person_audit(connection, order_id, 'ORDER_TITLE', actor,
+                                          {'title': previous}, {'title': title}, entity_type='order')
 
     def update_order_merchant(self, order_id: str, merchant: str, *, actor: str = "desktop") -> None:
         merchant = merchant.strip()
@@ -1506,69 +1664,371 @@ class FinanceRepository:
                                       {"merchant": order["merchant"]}, {"merchant": merchant},
                                       entity_type="order")
 
-    def cancel_order(
-        self,
-        order_id: str,
-        *,
-        reason: str,
-        actor: str = "desktop",
-    ) -> None:
+    def cancel_order(self, order_id: str, *, reason: str, actor: str = "desktop") -> None:
         reason = reason.strip()
         if not reason:
             raise ValueError("Indica el motivo de la anulación.")
         with self.database.transaction() as connection:
-            order = connection.execute(
-                "SELECT * FROM order_record WHERE id = ?", (order_id,)
+            parent = connection.execute(
+                "SELECT f.order_id FROM product_refund_repurchase l JOIN imported_product_refund f ON f.id=l.refund_id WHERE l.order_id=?",
+                (order_id,),
             ).fetchone()
-            if order is None:
+            root = parent['order_id'] if parent else order_id
+            linked = [r['order_id'] for r in connection.execute(
+                "SELECT l.order_id FROM product_refund_repurchase l JOIN imported_product_refund f ON f.id=l.refund_id WHERE f.order_id=?",
+                (root,),
+            )]
+            for target in [root, *linked]:
+                self._cancel_order_record(connection, target, reason, actor)
+
+    def delete_order(self, order_id: str) -> None:
+        """Permanently remove an order group and every payment linked to it."""
+        with self.database.transaction() as connection:
+            if not connection.execute(
+                "SELECT 1 FROM order_record WHERE id = ?", (order_id,)
+            ).fetchone():
                 raise ValueError("El pedido no existe.")
-            if order["order_status"] == "CANCELLED":
-                raise ValueError("El pedido ya está anulado.")
-            if (connection.execute('SELECT 1 FROM imported_product_refund WHERE order_id = ?', (order_id,)).fetchone()
-                    or connection.execute('SELECT 1 FROM product_refund_repurchase WHERE order_id = ?', (order_id,)).fetchone()):
-                raise ValueError('No se puede anular un pedido con devoluciones asociadas; conserva su historial.')
-            applied_receipts = connection.execute(
-                """
-                SELECT COALESCE(SUM(ra.amount_cents), 0)
-                FROM receipt_application ra
-                JOIN receivable r ON r.id = ra.receivable_id
-                JOIN user_payment up ON up.id = ra.payment_id
-                WHERE r.order_id = ? AND ra.application_status = 'ACTIVE' AND up.payment_status = 'ACTIVE'
-                """,
-                (order_id,),
-            ).fetchone()[0]
-            applied_installments = connection.execute(
-                """
-                SELECT COUNT(*)
-                FROM installment_payment_application ipa
-                JOIN installment i ON i.id = ipa.installment_id
-                JOIN financing_plan f ON f.id = i.plan_id
-                WHERE f.order_id = ? AND ipa.application_status = 'ACTIVE'
-                """,
-                (order_id,),
-            ).fetchone()[0]
-            if int(applied_receipts) or int(applied_installments):
-                raise ValueError(
-                    "No se puede anular: el pedido tiene abonos personales o familiares "
-                    "o pagos aplicados a cuotas. Revierte esas operaciones "
-                    "explícitamente antes de intentarlo."
+
+            order_ids: set[str] = set()
+            pending_order_ids = [order_id]
+            while pending_order_ids:
+                current = pending_order_ids.pop()
+                if current in order_ids:
+                    continue
+                order_ids.add(current)
+                parent_orders = connection.execute(
+                    """
+                    SELECT f.order_id
+                    FROM product_refund_repurchase l
+                    JOIN imported_product_refund f ON f.id = l.refund_id
+                    WHERE l.order_id = ?
+                    """,
+                    (current,),
+                ).fetchall()
+                child_orders = connection.execute(
+                    """
+                    SELECT l.order_id
+                    FROM product_refund_repurchase l
+                    JOIN imported_product_refund f ON f.id = l.refund_id
+                    WHERE f.order_id = ?
+                    """,
+                    (current,),
+                ).fetchall()
+                pending_order_ids.extend(
+                    str(row["order_id"]) for row in (*parent_orders, *child_orders)
                 )
-            now = datetime.now(timezone.utc).isoformat()
-            connection.execute(
+
+            def select_related_ids(query: str, identities: set[str]) -> set[str]:
+                if not identities:
+                    return set()
+                placeholders = ",".join("?" for _ in identities)
+                return {
+                    str(row[0])
+                    for row in connection.execute(
+                        query.format(placeholders), tuple(identities)
+                    )
+                }
+
+            def delete_related_rows(table: str, column: str, identities: set[str]) -> None:
+                if identities:
+                    placeholders = ",".join("?" for _ in identities)
+                    connection.execute(
+                        f"DELETE FROM {table} WHERE {column} IN ({placeholders})",
+                        tuple(identities),
+                    )
+
+            plan_ids = select_related_ids(
+                "SELECT id FROM financing_plan WHERE order_id IN ({})", order_ids
+            )
+            installment_ids = select_related_ids(
+                "SELECT id FROM installment WHERE plan_id IN ({})", plan_ids
+            )
+            receivable_ids = select_related_ids(
+                "SELECT id FROM receivable WHERE order_id IN ({})", order_ids
+            )
+            receipt_payment_ids = select_related_ids(
+                "SELECT DISTINCT payment_id FROM receipt_application "
+                "WHERE receivable_id IN ({})",
+                receivable_ids,
+            )
+            bank_payment_ids = select_related_ids(
+                "SELECT DISTINCT payment_id FROM installment_payment_application "
+                "WHERE installment_id IN ({})",
+                installment_ids,
+            )
+
+            refund_ids = select_related_ids(
+                "SELECT id FROM imported_product_refund WHERE order_id IN ({})",
+                order_ids,
+            )
+            refund_ids.update(
+                select_related_ids(
+                    "SELECT refund_id FROM product_refund_repurchase "
+                    "WHERE order_id IN ({})",
+                    order_ids,
+                )
+            )
+            adjusted_refund_ids = select_related_ids(
+                "SELECT DISTINCT refund_id FROM product_repurchase_adjustment "
+                "WHERE order_id IN ({})",
+                order_ids,
+            )
+            movement_ids = select_related_ids(
+                "SELECT movement_id FROM imported_product_refund "
+                "WHERE order_id IN ({}) AND movement_id IS NOT NULL",
+                order_ids,
+            )
+
+            target_charge_keys = {
+                f"NORMAL:{identity}" for identity in order_ids
+            } | {f"MSI:{identity}" for identity in installment_ids}
+
+            def nested_values(value: object, key: str) -> set[str]:
+                found: set[str] = set()
+                if isinstance(value, dict):
+                    for item_key, item_value in value.items():
+                        if item_key == key and isinstance(item_value, str):
+                            found.add(item_value)
+                        found.update(nested_values(item_value, key))
+                elif isinstance(value, list):
+                    for item in value:
+                        found.update(nested_values(item, key))
+                return found
+
+            direct_references = (
+                order_ids
+                | plan_ids
+                | installment_ids
+                | receivable_ids
+                | refund_ids
+                | adjusted_refund_ids
+                | movement_ids
+            )
+            direct_markers = {json.dumps(identity) for identity in direct_references}
+            linked_payment_candidates: set[str] = set()
+            for event in connection.execute(
+                "SELECT entity_id, old_value, new_value FROM audit_event"
+            ):
+                values = (event["old_value"], event["new_value"])
+                references_order = str(event["entity_id"]) in direct_references or any(
+                    marker in (value or "")
+                    for marker in direct_markers
+                    for value in values
+                )
+                if references_order:
+                    for value in values:
+                        if value is not None:
+                            try:
+                                linked_payment_candidates.update(
+                                    nested_values(json.loads(value), "payment_id")
+                                )
+                                linked_payment_candidates.update(
+                                    nested_values(json.loads(value), "bank_payment_id")
+                                )
+                                linked_payment_candidates.update(
+                                    nested_values(json.loads(value), "person_payment_id")
+                                )
+                            except (TypeError, ValueError) as error:
+                                raise ValueError(
+                                    "No se pudo verificar el historial relacionado; "
+                                    "no se eliminó el pedido."
+                                ) from error
+
+            target_charge_markers = {
+                json.dumps(charge_key) for charge_key in target_charge_keys
+            }
+            for event in connection.execute(
                 """
-                UPDATE order_record
-                SET order_status = 'CANCELLED', cancelled_at = ?,
-                    cancelled_by = ?, cancellation_reason = ?
-                WHERE id = ? AND order_status = 'ACTIVE'
-                """,
-                (now, actor, reason, order_id),
+                SELECT entity_id, old_value, new_value
+                FROM audit_event
+                WHERE action IN (
+                    'BANK_CHARGE_PAYMENT_APPLIED',
+                    'BANK_CHARGE_APPLICATIONS_CLEARED'
+                )
+                """
+            ):
+                values = (event["old_value"], event["new_value"])
+                if not any(
+                    marker in (value or "")
+                    for marker in target_charge_markers
+                    for value in values
+                ):
+                    continue
+                event_charge_keys: set[str] = set()
+                for value in values:
+                    if value is not None:
+                        try:
+                            event_charge_keys.update(
+                                nested_values(json.loads(value), "charge_key")
+                            )
+                        except (TypeError, ValueError) as error:
+                            raise ValueError(
+                                "No se pudo verificar el historial de pagos; "
+                                "no se eliminó el pedido."
+                            ) from error
+                if target_charge_keys.intersection(event_charge_keys):
+                    bank_payment_ids.add(str(event["entity_id"]))
+
+            receipt_payment_ids.update(
+                select_related_ids(
+                    "SELECT id FROM user_payment WHERE id IN ({})",
+                    linked_payment_candidates,
+                )
             )
-            self._insert_person_audit(
-                connection, order_id, "ORDER_CANCELLED", actor,
-                {"order_status": "ACTIVE"},
-                {"order_status": "CANCELLED", "reason": reason, "cancelled_at": now},
-                entity_type="order",
+            bank_payment_ids.update(
+                select_related_ids(
+                    "SELECT id FROM institution_payment WHERE id IN ({})",
+                    linked_payment_candidates,
+                )
             )
+            linked_payment_ids = receipt_payment_ids | bank_payment_ids
+            audit_references = direct_references | linked_payment_ids
+            audit_markers = {json.dumps(identity) for identity in audit_references}
+            audit_event_ids: set[str] = set()
+            for event in connection.execute(
+                "SELECT id, entity_id, old_value, new_value FROM audit_event"
+            ):
+                if str(event["entity_id"]) in audit_references or any(
+                    marker in (event[column] or "")
+                    for marker in audit_markers
+                    for column in ("old_value", "new_value")
+                ):
+                    audit_event_ids.add(str(event["id"]))
+
+            suggestion_ids = audit_references
+            if suggestion_ids:
+                placeholders = ",".join("?" for _ in suggestion_ids)
+                connection.execute(
+                    "DELETE FROM match_suggestion "
+                    f"WHERE source_a_id IN ({placeholders}) "
+                    f"OR source_b_id IN ({placeholders})",
+                    tuple(suggestion_ids) * 2,
+                )
+
+            affected_installments = installment_ids | select_related_ids(
+                "SELECT DISTINCT installment_id FROM installment_payment_application "
+                "WHERE payment_id IN ({})",
+                bank_payment_ids,
+            )
+            receipt_filters = []
+            receipt_parameters: tuple[str, ...] = ()
+            if receivable_ids:
+                receipt_filters.append(
+                    "receivable_id IN (" + ",".join("?" for _ in receivable_ids) + ")"
+                )
+                receipt_parameters += tuple(receivable_ids)
+            if receipt_payment_ids:
+                receipt_filters.append(
+                    "payment_id IN (" + ",".join("?" for _ in receipt_payment_ids) + ")"
+                )
+                receipt_parameters += tuple(receipt_payment_ids)
+            if receipt_filters:
+                connection.execute(
+                    "DELETE FROM receipt_application WHERE "
+                    + " OR ".join(receipt_filters),
+                    receipt_parameters,
+                )
+
+            installment_filters = []
+            installment_parameters: tuple[str, ...] = ()
+            if installment_ids:
+                installment_filters.append(
+                    "installment_id IN (" + ",".join("?" for _ in installment_ids) + ")"
+                )
+                installment_parameters += tuple(installment_ids)
+            if bank_payment_ids:
+                installment_filters.append(
+                    "payment_id IN (" + ",".join("?" for _ in bank_payment_ids) + ")"
+                )
+                installment_parameters += tuple(bank_payment_ids)
+            if installment_filters:
+                connection.execute(
+                    "DELETE FROM installment_payment_application WHERE "
+                    + " OR ".join(installment_filters),
+                    installment_parameters,
+                )
+            for installment_id in affected_installments - installment_ids:
+                self._refresh_installment_payment_status(connection, installment_id)
+
+            delete_related_rows("product_repurchase_adjustment", "order_id", order_ids)
+            delete_related_rows("product_repurchase_adjustment", "refund_id", refund_ids)
+            delete_related_rows("product_refund_repurchase", "order_id", order_ids)
+            delete_related_rows("product_refund_repurchase", "refund_id", refund_ids)
+            delete_related_rows("product_refund_adjustment", "refund_id", refund_ids)
+            delete_related_rows("subscription_surcharge", "order_id", order_ids)
+            delete_related_rows("subscription_charge", "order_id", order_ids)
+            delete_related_rows("imported_product_refund", "order_id", order_ids)
+            delete_related_rows("institution_movement", "id", movement_ids)
+            delete_related_rows("user_payment", "id", receipt_payment_ids)
+            delete_related_rows("institution_payment", "id", bank_payment_ids)
+            delete_related_rows("receivable", "id", receivable_ids)
+            delete_related_rows("financing_plan", "id", plan_ids)
+            delete_related_rows("order_record", "id", order_ids)
+            delete_related_rows("audit_event", "id", audit_event_ids)
+
+    def _cancel_order_record(self, connection, order_id, reason, actor):
+        order = connection.execute(
+            "SELECT * FROM order_record WHERE id = ?", (order_id,)
+        ).fetchone()
+        if order is None:
+            raise ValueError("El pedido no existe.")
+        if order["order_status"] == "CANCELLED":
+            raise ValueError("El pedido ya está anulado.")
+        applied_receipts = connection.execute(
+            """
+            SELECT COALESCE(SUM(ra.amount_cents), 0)
+            FROM receipt_application ra
+            JOIN receivable r ON r.id = ra.receivable_id
+            JOIN user_payment up ON up.id = ra.payment_id
+            WHERE r.order_id = ? AND ra.application_status = 'ACTIVE' AND up.payment_status = 'ACTIVE'
+            """,
+            (order_id,),
+        ).fetchone()[0]
+        applied_installments = connection.execute(
+            """
+            SELECT COUNT(*)
+            FROM installment_payment_application ipa
+            JOIN installment i ON i.id = ipa.installment_id
+            JOIN financing_plan f ON f.id = i.plan_id
+            WHERE f.order_id = ? AND ipa.application_status = 'ACTIVE'
+            """,
+            (order_id,),
+        ).fetchone()[0]
+        if int(applied_receipts) or int(applied_installments):
+            raise ValueError(
+                "No se puede anular: el pedido tiene abonos personales o familiares "
+                "o pagos aplicados a cuotas. Revierte esas operaciones "
+                "explícitamente antes de intentarlo."
+            )
+        now = datetime.now(timezone.utc).isoformat()
+        connection.execute(
+            """
+            UPDATE order_record
+            SET order_status = 'CANCELLED', cancelled_at = ?,
+                cancelled_by = ?, cancellation_reason = ?
+            WHERE id = ? AND order_status = 'ACTIVE'
+            """,
+            (now, actor, reason, order_id),
+        )
+        connection.execute(
+            "UPDATE institution_movement SET status='REJECTED' WHERE id IN (SELECT movement_id FROM imported_product_refund WHERE order_id=?)",
+            (order_id,),
+        )
+        for refund in connection.execute('SELECT * FROM imported_product_refund WHERE order_id=?', (order_id,)).fetchall():
+            # Release the active receipt identity for a corrected re-import;
+            # keep the original reference in the audit and the refund itself.
+            archived_key = f"cancelled-order:{order_id}:{refund['source_key']}"
+            connection.execute('UPDATE imported_product_refund SET source_key=? WHERE id=?',
+                               (archived_key, refund['id']))
+            self._insert_person_audit(connection, refund['id'], 'PRODUCT_REFUND_CANCELLED_WITH_ORDER', actor,
+                dict(refund), {'source_key': archived_key, 'order_id': order_id,
+                               'excluded_from_balances': True, 'reason': reason}, entity_type='refund')
+        self._insert_person_audit(
+            connection, order_id, "ORDER_CANCELLED", actor,
+            {"order_status": "ACTIVE"},
+            {"order_status": "CANCELLED", "reason": reason, "cancelled_at": now},
+            entity_type="order",
+        )
 
     def apply_institution_payment_to_installment(
         self,
@@ -1612,6 +2072,8 @@ class FinanceRepository:
                 """,
                 (payment_id,),
             ).fetchone()[0]
+            from .bank_allocations import payment_used
+            used_payment = payment_used(self,payment_id)
             used_installment = connection.execute(
                 """
                 SELECT COALESCE(SUM(amount_cents), 0)
@@ -1625,7 +2087,8 @@ class FinanceRepository:
             )
             if int(used_payment) + amount_cents > int(payment["amount_cents"]):
                 raise ValueError("La aplicación excede el pago disponible.")
-            if int(used_installment) + amount_cents > installment_total:
+            effective = next(i for i in self.list_installments(installment['instrument_id']) if i['id'] == installment_id)
+            if amount_cents > effective['remaining_cents']:
                 raise ValueError("La aplicación excede el saldo de la cuota.")
             applied_at = datetime.now(timezone.utc).isoformat()
             connection.execute(
@@ -1633,6 +2096,10 @@ class FinanceRepository:
                 INSERT INTO installment_payment_application
                     (payment_id, installment_id, amount_cents, applied_at)
                 VALUES (?, ?, ?, ?)
+                ON CONFLICT(payment_id,installment_id) DO UPDATE SET
+                    amount_cents=CASE WHEN installment_payment_application.application_status='ACTIVE'
+                        THEN installment_payment_application.amount_cents+excluded.amount_cents ELSE excluded.amount_cents END,
+                    applied_at=excluded.applied_at,application_status='ACTIVE',reversed_at=NULL,reversed_by=NULL,reversal_reason=NULL
                 """,
                 (payment_id, installment_id, amount_cents, applied_at),
             )
@@ -1826,6 +2293,7 @@ class FinanceRepository:
         if row is None:
             return None
         result = dict(row)
+        result['title'] = self._order_title(self.database.connection, order_id)
         manual = self.database.connection.execute(
             "SELECT new_value FROM audit_event WHERE entity_id=? AND action='MANUAL_CONCEPTS_SAVED' ORDER BY rowid DESC LIMIT 1",
             (order_id,),
@@ -2012,7 +2480,7 @@ class FinanceRepository:
                 ),
             )
 
-    def link_order_to_msi(self, order_id, due_dates, *, actor='desktop'):
+    def link_order_to_msi(self, order_id, due_dates, *, actor='desktop', review_calendar=False, calendar_exception_reason=None):
         """Classify the existing charge; never create a second order or receivable."""
         with self.database.transaction() as connection:
             order = self.get_order(order_id)
@@ -2027,6 +2495,13 @@ class FinanceRepository:
             dates = [self._required_iso_date(d,'La fecha de mensualidad') for d in due_dates]
             if dates[0] < order['ordered_at'] or any(a>=b for a,b in zip(dates,dates[1:])):
                 raise ValueError('Las mensualidades deben tener fechas crecientes, posteriores a la compra.')
+            problems = []
+            if review_calendar:
+                from .msi_date_review import validate_review
+                problems = validate_review(self,order['instrument_id'],order['ordered_at'],dates,calendar_exception_reason)
+            if problems:
+                from .msi_date_review import audit_exception
+                audit_exception(self,connection,order_id,order['instrument_id'],dates,calendar_exception_reason,problems,actor)
             connection.execute("UPDATE order_record SET purchase_mode='MSI' WHERE id=?",(order_id,))
             self._insert_financing_plan(connection,plan_id=f'plan:{order_id}',order_id=order_id,
                 instrument_id=order['instrument_id'],principal_cents=order['charged_cents'],interest_cents=0,due_dates=tuple(dates))
@@ -2113,9 +2588,8 @@ class FinanceRepository:
             LEFT JOIN installment_period_assignment a ON a.installment_id = i.id
             WHERE f.instrument_id = ? AND o.order_status = 'ACTIVE'
         """
-        if period_key is not None:
-            query += " AND a.period_key = ?"
-            parameters.append(period_key)
+        # Compute the full plan before filtering so credits are never allocated
+        # again independently for every requested month.
         query += " ORDER BY i.due_date IS NULL, i.due_date, i.number"
         result = []
         for row in self.database.connection.execute(query, parameters).fetchall():
@@ -2133,7 +2607,30 @@ class FinanceRepository:
                 else "PARTIAL" if item["applied_cents"] else "PENDING"
             )
             result.append(item)
-        return result
+        from valenza.finance.installment_projection import split_cents
+        for order_id in {item['order_id'] for item in result}:
+            installments = sorted((i for i in result if i['order_id'] == order_id), key=lambda i: i['number'])
+            credited = self.database.connection.execute(
+                "SELECT COALESCE(SUM(amount_cents),0) FROM imported_product_refund "
+                "WHERE order_id=? AND status='ACCREDITED' AND destination_id=?",
+                (order_id, instrument_id)).fetchone()[0]
+            charged = self.database.connection.execute(
+                "SELECT charged_cents FROM order_record WHERE id=?", (order_id,)).fetchone()[0]
+            applied = sum(i['applied_cents'] for i in installments)
+            pending = sum(i['remaining_cents'] for i in installments)
+            # A manually corrected forecast may already include the credit.
+            # Cap against net original principal instead of subtracting twice.
+            reduction = min(pending, max(0, pending - max(0, charged + sum(i['interest_cents'] for i in installments) - credited - applied))) if credited else 0
+            principal_pending = [min(i['remaining_cents'], i['principal_cents']) for i in installments]
+            portions = split_cents(min(reduction, sum(principal_pending)), principal_pending)
+            for item, credit in zip(installments, portions):
+                item['original_principal_cents'] = item['principal_cents']
+                item['refund_cents'] = credit
+                item['principal_cents'] -= credit
+                item['remaining_cents'] -= credit
+                item['payment_status'] = ('PAID' if not item['remaining_cents'] else
+                                          'PARTIAL' if item['applied_cents'] else 'PENDING')
+        return [item for item in result if period_key is None or item['period_key'] == period_key]
 
     def confirm_installment_period(
         self,
@@ -2181,6 +2678,7 @@ class FinanceRepository:
         installment_id: str,
         due_date: str,
         actor: str = "desktop",
+        review_calendar=False, calendar_exception_reason=None,
     ) -> None:
         parsed = self._parse_iso_date(due_date, "La fecha de la cuota")
         if parsed is None:
@@ -2188,7 +2686,7 @@ class FinanceRepository:
         with self.database.transaction() as connection:
             installment = connection.execute(
                 """
-                SELECT i.due_date, i.plan_id, i.number, f.instrument_id, o.order_status
+                SELECT i.due_date, i.plan_id, i.number, f.instrument_id, f.order_id, o.ordered_at, o.order_status
                 FROM installment i
                 JOIN financing_plan f ON f.id = i.plan_id
                 JOIN order_record o ON o.id = f.order_id
@@ -2204,6 +2702,12 @@ class FinanceRepository:
             if any((r['number'] < installment['number'] and r['due_date'] >= parsed.isoformat()) or
                    (r['number'] > installment['number'] and r['due_date'] <= parsed.isoformat()) for r in other_dates):
                 raise ValueError('La fecha debe conservar el orden de las mensualidades.')
+            if review_calendar:
+                from .msi_date_review import validate_review, audit_exception
+                problems = validate_review(self,installment['instrument_id'],installment['ordered_at'],
+                    (parsed.isoformat(),),calendar_exception_reason)
+                audit_exception(self,connection,installment['order_id'],installment['instrument_id'],
+                    (parsed.isoformat(),),calendar_exception_reason,problems,actor)
             old_date = installment["due_date"]
             calendar = connection.execute(
                 """
@@ -2354,6 +2858,9 @@ class FinanceRepository:
                 raise ValueError(
                     "No puedes reducir el pago por debajo de lo ya aplicado a cuotas."
                 )
+            from .bank_allocations import payment_used, funding
+            if amount_cents < payment_used(self,payment_id) or amount_cents < funding(self).get(payment_id,0):
+                raise ValueError('No puedes reducir el pago por debajo de sus aplicaciones o dinero familiar utilizado.')
             try:
                 connection.execute(
                     """
@@ -2467,12 +2974,23 @@ class FinanceRepository:
         effective_from: str,
         closing_day: int,
         due_day: int,
+        closing_date: str | None = None,
+        due_date: str | None = None,
         source: str = "manual",
         actor: str = "desktop",
     ) -> None:
         if not 1 <= closing_day <= 31 or not 1 <= due_day <= 31:
             raise ValueError("Los días de corte y pago deben estar entre 1 y 31.")
         effective_from = self._required_iso_date(effective_from, 'La fecha del calendario')
+        if closing_date is not None or due_date is not None:
+            cut = date.fromisoformat(self._required_iso_date(closing_date, 'La fecha de corte'))
+            due = date.fromisoformat(self._required_iso_date(due_date, 'La fecha limite de pago'))
+            if cut.day != closing_day or due.day != due_day:
+                raise ValueError('Las fechas completas no coinciden con los dias del calendario.')
+            month_gap = (due.year-cut.year)*12+due.month-cut.month
+            if due <= cut or month_gap != int(due_day <= closing_day):
+                raise ValueError('La fecha limite debe ser posterior al corte, en el mismo mes o el siguiente segun los dias elegidos.')
+
         with self.database.transaction() as connection:
             instrument = connection.execute(
                 "SELECT id,instrument_type FROM payment_instrument WHERE id = ? AND active = 1",
@@ -2524,6 +3042,8 @@ class FinanceRepository:
                     "closing_day": closing_day,
                     "due_day": due_day,
                     "revision": revision,
+                    "closing_date": closing_date,
+                    "due_date": due_date,
                 },
                 entity_type="instrument_calendar",
             )
@@ -2556,7 +3076,7 @@ class FinanceRepository:
                            ELSE 0
                        END)
                        FROM institution_movement m
-                       WHERE m.instrument_id = i.id
+                       WHERE m.instrument_id = i.id AND m.status != 'REJECTED'
                    ), 0) AS charged_cents,
                    COALESCE((
                        SELECT SUM(p.amount_cents)
@@ -2596,10 +3116,11 @@ class FinanceRepository:
                     due_year, due_month, min(due_day, monthrange(due_year, due_month)[1])
                 ).isoformat()
             installments = self.list_installments(str(item["instrument_id"]))
-            # Due-date forecast is distinct from the total credit liability and
-            # from a confirmed bank statement period. Never sum futures into this month.
+            # Cut-month projection is distinct from the total credit liability.
             from valenza.finance.monthly import month_totals
-            monthly=month_totals([dict(due_date=i['due_date'],amount_cents=i['remaining_cents']) for i in installments],today)
+            from .bank_periods import installment_cut
+            monthly=month_totals([dict(period_date=installment_cut(self.database.connection,i['order_id'],i['due_date']),
+                                      amount_cents=i['remaining_cents']) for i in installments],today)
             item['scheduled_month_cents']=monthly['current_cents']
             item['scheduled_overdue_cents']=monthly['overdue_cents']
             item['scheduled_future_cents']=monthly['future_cents']
@@ -2778,6 +3299,8 @@ class FinanceRepository:
                 """
                 INSERT INTO receipt_application(payment_id, receivable_id, amount_cents)
                 VALUES (?, ?, ?)
+                ON CONFLICT(payment_id, receivable_id) DO UPDATE SET
+                    amount_cents=receipt_application.amount_cents+excluded.amount_cents
                 """,
                 (payment_id, receivable_id, amount_cents),
             )
@@ -2941,9 +3464,13 @@ class FinanceRepository:
                                       entity_type="participation")
         return item
 
-    def person_receipt_accounts(self, user_id, *, include_future=False, include_undated=False):
+    def collection_reconciliation(self, *, as_of=None):
+        from .collection_reconciliation import reconcile_collections
+        return reconcile_collections(self, as_of=as_of)
+
+    def person_receipt_accounts(self, user_id, *, include_future=False, include_undated=False, include_undistributed=False):
         """Existing adjusted balances; future buckets are subsets, never extra debt."""
-        monthly = self.collection_monthly_summaries()
+        monthly = self.collection_reconciliation()
         forecast = self.upcoming_obligations()
         accounts = []
         for item in self.list_collection_items():
@@ -2954,22 +3481,26 @@ class FinanceRepository:
             buckets = monthly[item['receivable_id']]
             current = buckets['current_cents'] + buckets['overdue_cents']
             limit = current + (buckets['future_cents'] if include_future else 0) + (buckets['undated_cents'] if include_undated else 0)
+            limit += buckets['undistributed_cents'] if include_undistributed else 0
             dates = [f['due_date'] for f in forecast if f['kind']=='MSI' and f['source_id']==item.get('order_id')
                      and f['user_id']==user_id and f['due_date'] and
                      (include_future or f['due_date'][:7] <= date.today().strftime('%Y-%m'))]
             priority_date = min(dates) if dates else item['source_date'] or '9999-12-31'
             accounts.append(dict(item, current_cents=current, future_cents=buckets['future_cents'],
-                undated_cents=buckets['undated_cents'], eligible_cents=min(limit,item['remaining_cents']),
+                undated_cents=buckets['undated_cents'],
+                undistributed_cents=buckets['undistributed_cents'], inconsistent=buckets['inconsistent'],
+                alias=buckets['alias'], instrument_id=buckets['instrument_id'], modality=buckets['modality'],
+                eligible_cents=0 if buckets['inconsistent'] else min(limit,item['remaining_cents']),
                 priority_date=priority_date))
         return sorted(accounts, key=lambda a:(a['current_cents']==0, a['priority_date'], a['receivable_id']))
 
     def record_global_receipt(self, *, payment_id, user_id, amount_cents, received_at,
                               applications, expected_balances, include_future=False,
-                              include_undated=False, reference=None, actor='desktop'):
+                              include_undated=False, include_undistributed=False, expected_reconciliation=None, reference=None, actor='desktop', keep_credit=False, installment_targets=None):
         """One transfer, N applications and one audit, committed together."""
         if type(amount_cents) is not int or not 0 < amount_cents <= 9223372036854775807:
             raise ValueError('El abono debe ser positivo y expresado en centavos enteros.')
-        if type(include_future) is not bool or type(include_undated) is not bool:
+        if any(type(flag) is not bool for flag in (include_future,include_undated,include_undistributed)):
             raise ValueError('Confirma explícitamente las mensualidades incluidas.')
         received = self._parse_iso_date(received_at, 'La fecha del abono')
         if received is None:
@@ -2977,10 +3508,17 @@ class FinanceRepository:
         if not isinstance(applications, dict) or any(type(v) is not int or v < 0 for v in applications.values()):
             raise ValueError('Revisa los importes de la distribución.')
         applications = {k:v for k,v in applications.items() if v}
-        if sum(applications.values()) != amount_cents:
+        installment_targets = installment_targets or {}
+        if not isinstance(installment_targets,dict):
+            raise ValueError('Revisa las mensualidades seleccionadas.')
+        if type(keep_credit) is not bool or sum(applications.values()) > amount_cents:
+            raise ValueError('La distribución no puede superar el abono recibido.')
+        if sum(applications.values()) != amount_cents and not keep_credit:
             raise ValueError('La distribución debe sumar exactamente el abono recibido.')
         if not isinstance(expected_balances, dict):
             raise ValueError('Revisa nuevamente los saldos de la vista previa.')
+        if expected_reconciliation is not None and not isinstance(expected_reconciliation,dict):
+            raise ValueError('Revisa nuevamente la distribución de la vista previa.')
         with self.database.transaction() as connection:
             if not connection.in_transaction:
                 connection.execute('BEGIN IMMEDIATE')
@@ -2988,9 +3526,11 @@ class FinanceRepository:
             if existing:
                 actual = {r['receivable_id']:r['amount_cents'] for r in connection.execute(
                     "SELECT * FROM receipt_application WHERE payment_id=? AND application_status='ACTIVE'",(payment_id,))}
+                audit = connection.execute("SELECT new_value FROM audit_event WHERE entity_id=? AND action='GLOBAL_RECEIPT_RECORDED'",(payment_id,)).fetchone()
                 if (existing['payment_status']=='ACTIVE' and existing['user_id']==user_id and
                     existing['amount_cents']==amount_cents and existing['received_at']==received.isoformat() and
-                    existing['reference']==reference and actual==applications):
+                    existing['reference']==reference and actual==applications and
+                    audit and json.loads(audit[0]).get('installment_targets',{})==installment_targets):
                     return False
                 raise ValueError('Esta operación ya fue registrada; no se puede reutilizar su identificador.')
             person = connection.execute('SELECT active,is_owner FROM person WHERE id=?',(user_id,)).fetchone()
@@ -2998,12 +3538,29 @@ class FinanceRepository:
                 raise ValueError('Selecciona una persona activa.')
             role = 'PERSONAL' if person['is_owner'] else 'FAMILY'
             eligible = {i['receivable_id']:i for i in self.person_receipt_accounts(user_id,
-                include_future=include_future,include_undated=include_undated)}
+                include_future=include_future,include_undated=include_undated,include_undistributed=include_undistributed)}
             tracked = []
+            available_installments = {(i['receivable_id'],i['installment_id']): i for i in self.upcoming_obligations()
+                                      if i['kind']=='MSI'}
+            for identity, targets in installment_targets.items():
+                if not isinstance(targets,dict) or not targets or identity not in applications:
+                    raise ValueError('Revisa el destino del abono.')
+                if any(type(v) is not int or v<=0 for v in targets.values()) or sum(targets.values())!=applications[identity]:
+                    raise ValueError('El destino debe coincidir con el abono de la compra.')
+                for key, value in targets.items():
+                    target = available_installments.get((identity,key))
+                    if (not target or target['receivable_id']!=identity or target['user_id']!=user_id
+                        or value>target['amount_cents'] or not include_future):
+                        raise ValueError('La mensualidad cambió o el importe supera su pendiente; revisa nuevamente.')
             for identity, amount in applications.items():
                 item = eligible.get(identity)
                 if not item or item['participant_role'] != role:
                     raise ValueError('No se pueden mezclar personas, participaciones personales y familiares o pedidos anulados.')
+                if item['inconsistent']:
+                    raise ValueError('Inconsistencia: la distribución no coincide con la deuda. No se ajustará automáticamente.')
+                if expected_reconciliation is not None and expected_reconciliation.get(identity) != {
+                        key:item[key] for key in ('undistributed_cents','eligible_cents')}:
+                    raise ValueError('La distribución cambió desde la vista previa. Revisa nuevamente el abono.')
                 if expected_balances.get(identity) != item['remaining_cents']:
                     raise ValueError('Los saldos cambiaron desde la vista previa. Revisa nuevamente la distribución.')
                 if amount > item['eligible_cents']:
@@ -3022,14 +3579,445 @@ class FinanceRepository:
                                    (payment_id,identity,amount))
             self._insert_person_audit(connection,payment_id,'GLOBAL_RECEIPT_RECORDED',actor,None,
                 dict(user_id=user_id,amount_cents=amount_cents,applications=applications,expected_balances=expected_balances,
-                     include_future=include_future,include_undated=include_undated,payment_kind=role,
+                     include_future=include_future,include_undated=include_undated,include_undistributed=include_undistributed,
+                     credit_cents=amount_cents-sum(applications.values()),
+                     installment_targets=installment_targets,
+                     reconciliation={identity:dict(undistributed_cents=eligible[identity]['undistributed_cents'],
+                         included_undistributed_cents=max(0,amount-(eligible[identity]['eligible_cents']-eligible[identity]['undistributed_cents'])) if include_undistributed else 0,
+                         instrument_id=eligible[identity]['instrument_id']) for identity,amount in applications.items()},payment_kind=role,
                      received_at=received.isoformat(),reference=reference,tracking_started=tracked,
                      eligibility_as_of=date.today().isoformat()),entity_type='receipt')
         return True
 
+    def record_order_period_settlement(self, *, settlement_id, order_id, user_id, period,
+                                       bank_amount_cents, paid_at, expected_people_cents=None):
+        """Settle a share. An explicit expected_people_cents selects receipts only."""
+        if not isinstance(settlement_id, str) or not settlement_id.strip():
+            raise ValueError('Falta el identificador de la liquidación.')
+        if type(bank_amount_cents) is not int or bank_amount_cents < 0:
+            raise ValueError('El pago bancario debe expresarse en centavos enteros.')
+        try:
+            period_start = date.fromisoformat(period + '-01')
+        except (TypeError, ValueError):
+            raise ValueError('Selecciona un mes válido.')
+        if period_start.strftime('%Y-%m') != period:
+            raise ValueError('Selecciona un mes válido.')
+        paid = self._parse_iso_date(paid_at, 'La fecha del pago')
+        if paid is None:
+            raise ValueError('La fecha del pago es obligatoria.')
+
+        from .bank_periods import period_forecast
+        from .bank_allocations import apply as apply_bank_payment
+
+        with self.database.transaction() as connection:
+            if not connection.in_transaction:
+                connection.execute('BEGIN IMMEDIATE')
+            previous = connection.execute(
+                "SELECT new_value FROM audit_event WHERE entity_id=? AND action='ORDER_PERIOD_SETTLEMENT_RECORDED'",
+                (settlement_id,)).fetchone()
+            if previous:
+                saved = json.loads(previous['new_value'])
+                if (saved.get('order_id') == order_id and saved.get('user_id') == user_id
+                        and saved.get('period') == period
+                        and saved.get('bank_amount_cents') == bank_amount_cents
+                        and (expected_people_cents is None or saved.get('person_amount_cents') == expected_people_cents)
+                        and saved.get('paid_at') == paid.isoformat()):
+                    return dict(saved, already_recorded=True)
+                raise ValueError('La liquidación ya existe con otros datos.')
+
+            order = connection.execute(
+                "SELECT id,instrument_id FROM order_record WHERE id=? AND order_status='ACTIVE'",
+                (order_id,)).fetchone()
+            if not order:
+                raise ValueError('Selecciona un pedido activo.')
+            instrument = connection.execute(
+                "SELECT id,instrument_type FROM payment_instrument WHERE id=? AND active=1",
+                (order['instrument_id'],)).fetchone()
+            if not instrument or instrument['instrument_type'] not in ('CREDIT_CARD', 'CREDIT_LINE'):
+                raise ValueError('El pedido no tiene una tarjeta de crédito activa.')
+
+            if expected_people_cents is not None:
+                if type(expected_people_cents) is not int or expected_people_cents <= 0 or bank_amount_cents:
+                    raise ValueError('Elige un saldo pendiente de personas sin pago bancario.')
+            else:
+                forecast = period_forecast(self, [order['instrument_id']], period_start)
+                bank_entries = [entry for entry in forecast['entries']
+                                if entry.get('source_id') == order_id
+                                and entry.get('period_date') and entry['period_date'][:7] == period
+                                and entry['remaining_cents'] > 0]
+                expected_bank = sum(entry['remaining_cents'] for entry in bank_entries)
+                if expected_bank != bank_amount_cents:
+                    raise ValueError('El pendiente bancario del pedido cambió. Actualiza Cobros antes de liquidar.')
+                if expected_bank and not bank_entries:
+                    raise ValueError('No se pudieron identificar los cargos bancarios del pedido y periodo.')
+
+            shares = self.list_collection_items()
+            share = next((item for item in shares if item.get('order_id') == order_id
+                          and item['user_id'] == user_id
+                          and item['participant_role'] in ('PERSONAL', 'FAMILY')), None)
+            if not share:
+                raise ValueError('La persona no tiene una cuenta activa para este pedido.')
+            bucket = self.collection_reconciliation(as_of=period_start).get(share['receivable_id'])
+            if not bucket or bucket.get('instrument_id') != order['instrument_id']:
+                raise ValueError('No se encontró el saldo del pedido para la tarjeta y periodo elegidos.')
+            person_amount = bucket['current_cents']
+            if expected_people_cents is not None and person_amount != expected_people_cents:
+                raise ValueError('El pendiente cambió. Actualiza las cuentas antes de marcar el pago.')
+            if person_amount <= 0:
+                raise ValueError('La cuenta de esta persona ya está saldada en el periodo elegido.')
+
+            obligations = self.upcoming_obligations(participations=shares)
+            targets = {}
+            for obligation in obligations:
+                if (obligation['kind'] == 'MSI' and obligation.get('source_id') == order_id
+                        and obligation.get('user_id') == user_id and obligation.get('period_date')
+                        and obligation['period_date'][:7] == period):
+                    targets[obligation['installment_id']] = targets.get(
+                        obligation['installment_id'], 0) + obligation['amount_cents']
+            if bucket['is_msi'] and sum(targets.values()) != person_amount:
+                raise ValueError('No se pudieron identificar las cuotas de este pedido y periodo.')
+
+            accounts = {item['receivable_id']: item for item in self.person_receipt_accounts(
+                user_id, include_future=True)}
+            account = accounts.get(share['receivable_id'])
+            if not account or account['inconsistent'] or person_amount > account['eligible_cents']:
+                raise ValueError('La cuenta cambió o tiene una distribución inconsistente; revisa Cobros.')
+
+            bank_payment_id = None
+            if bank_amount_cents:
+                bank_payment_id = settlement_id + ':bank'
+                self.record_institution_payment(payment_id=bank_payment_id,
+                    instrument_id=order['instrument_id'], paid_at=paid.isoformat(),
+                    amount_cents=bank_amount_cents, reference='Liquidación de pedido ' + order_id)
+                for entry in sorted(bank_entries, key=lambda item:(item.get('due_date') or '9999',item['charge_key'])):
+                    apply_bank_payment(self, payment_id=bank_payment_id, charge_key=entry['charge_key'],
+                        amount_cents=entry['remaining_cents'], expected_remaining=entry['remaining_cents'],
+                        as_of=period_start)
+
+            receipt_id = settlement_id + ':person'
+            self.record_global_receipt(payment_id=receipt_id, user_id=user_id,
+                amount_cents=person_amount, received_at=paid.isoformat(),
+                reference=f'Liquidación de pedido {order_id} · {period}',
+                applications={share['receivable_id']: person_amount},
+                expected_balances={share['receivable_id']: account['remaining_cents']},
+                expected_reconciliation={share['receivable_id']: {
+                    key: account[key] for key in ('undistributed_cents', 'eligible_cents')}},
+                include_future=True,
+                installment_targets={share['receivable_id']: targets} if targets else {})
+
+            result = dict(settlement_id=settlement_id, order_id=order_id, user_id=user_id,
+                instrument_id=order['instrument_id'], period=period,
+                bank_payment_id=bank_payment_id, bank_amount_cents=bank_amount_cents,
+                person_payment_id=receipt_id, person_amount_cents=person_amount,
+                paid_at=paid.isoformat())
+            self._insert_person_audit(connection, settlement_id, 'ORDER_PERIOD_SETTLEMENT_RECORDED',
+                'desktop', None, result, entity_type='order_period_settlement')
+            return result
+
+    def record_person_month_settlement(self, *, settlement_id, instrument_id, user_id,
+                                       period, expected_bank_amount_cents,
+                                       expected_person_amount_cents, paid_at):
+        """Settle one person's selected card-month accounts and matching bank charges atomically."""
+        if not isinstance(settlement_id, str) or not settlement_id.strip():
+            raise ValueError('Falta el identificador de la liquidación.')
+        if (type(expected_bank_amount_cents) is not int or expected_bank_amount_cents < 0
+                or type(expected_person_amount_cents) is not int or expected_person_amount_cents <= 0):
+            raise ValueError('Los importes esperados deben expresarse en centavos enteros.')
+        try:
+            period_start = date.fromisoformat(period + '-01')
+        except (TypeError, ValueError):
+            raise ValueError('Selecciona un mes válido.')
+        if period_start.strftime('%Y-%m') != period:
+            raise ValueError('Selecciona un mes válido.')
+        paid = self._parse_iso_date(paid_at, 'La fecha del pago')
+        if paid is None:
+            raise ValueError('La fecha del pago es obligatoria.')
+
+        from .bank_periods import period_forecast
+        from .bank_allocations import apply as apply_bank_payment
+
+        with self.database.transaction() as connection:
+            if not connection.in_transaction:
+                connection.execute('BEGIN IMMEDIATE')
+            previous = connection.execute(
+                "SELECT new_value FROM audit_event WHERE entity_id=? AND action='PERSON_MONTH_SETTLEMENT_RECORDED'",
+                (settlement_id,)).fetchone()
+            if previous:
+                saved = json.loads(previous['new_value'])
+                if (saved.get('instrument_id') == instrument_id and saved.get('user_id') == user_id
+                        and saved.get('period') == period
+                        and saved.get('bank_amount_cents') == expected_bank_amount_cents
+                        and saved.get('person_amount_cents') == expected_person_amount_cents
+                        and saved.get('paid_at') == paid.isoformat()):
+                    return dict(saved, already_recorded=True)
+                raise ValueError('La liquidación ya existe con otros datos.')
+
+            instrument = connection.execute(
+                "SELECT id,instrument_type FROM payment_instrument WHERE id=? AND active=1",
+                (instrument_id,)).fetchone()
+            if not instrument or instrument['instrument_type'] not in ('CREDIT_CARD', 'CREDIT_LINE'):
+                raise ValueError('Selecciona una tarjeta de crédito activa.')
+            person = connection.execute(
+                'SELECT active FROM person WHERE id=?', (user_id,)).fetchone()
+            if not person or not person['active']:
+                raise ValueError('Selecciona una persona activa.')
+
+            shares = self.list_collection_items()
+            monthly = self.collection_reconciliation(as_of=period_start)
+            obligations = self.upcoming_obligations(participations=shares)
+            accounts = {item['receivable_id']: item for item in self.person_receipt_accounts(
+                user_id, include_future=True)}
+            applications = {}
+            installment_targets = {}
+            order_ids = set()
+            for share in shares:
+                if (share['user_id'] != user_id
+                        or share['participant_role'] not in ('PERSONAL', 'FAMILY')):
+                    continue
+                bucket = monthly.get(share['receivable_id'])
+                if not bucket or bucket.get('instrument_id') != instrument_id:
+                    continue
+                amount = bucket['current_cents']
+                if amount <= 0:
+                    continue
+                if bucket['inconsistent']:
+                    raise ValueError('Hay una distribución inconsistente; corrige la cuenta antes de saldar.')
+                if not share.get('order_id'):
+                    raise ValueError('No se pudo vincular una cuenta del mes con un pedido y su cargo bancario.')
+                account = accounts.get(share['receivable_id'])
+                if (not account or account['inconsistent'] or amount > account['eligible_cents']):
+                    raise ValueError('La cuenta cambió o tiene una distribución inconsistente; revisa Cobros.')
+                targets = {}
+                for obligation in obligations:
+                    if (obligation['kind'] == 'MSI'
+                            and obligation.get('source_id') == share['order_id']
+                            and obligation.get('user_id') == user_id
+                            and obligation.get('period_date')
+                            and obligation['period_date'][:7] == period):
+                        installment = obligation['installment_id']
+                        targets[installment] = targets.get(installment, 0) + obligation['amount_cents']
+                if bucket['is_msi'] and sum(targets.values()) != amount:
+                    raise ValueError('No se pudieron identificar las cuotas de esta persona y mes.')
+                applications[share['receivable_id']] = amount
+                if targets:
+                    installment_targets[share['receivable_id']] = targets
+                order_ids.add(share['order_id'])
+
+            if not applications:
+                raise ValueError('La persona ya no tiene pedidos pendientes en esa tarjeta y mes.')
+            person_amount_cents = sum(applications.values())
+            if person_amount_cents != expected_person_amount_cents:
+                raise ValueError('El pendiente de la persona cambió; actualiza Cobros antes de saldar.')
+
+            forecast = period_forecast(self, [instrument_id], period_start)
+            bank_entries = [entry for entry in forecast['entries']
+                            if entry.get('source_id') in order_ids
+                            and entry.get('period_date')
+                            and entry['period_date'][:7] == period]
+            identified_orders = {entry['source_id'] for entry in bank_entries}
+            if identified_orders != order_ids:
+                raise ValueError('No se pudieron identificar todos los cargos bancarios de sus pedidos en ese mes.')
+            pending_bank_entries = [entry for entry in bank_entries if entry['remaining_cents'] > 0]
+            bank_amount_cents = sum(entry['remaining_cents'] for entry in pending_bank_entries)
+            if bank_amount_cents != expected_bank_amount_cents:
+                raise ValueError('El pendiente bancario de sus pedidos cambió; actualiza Cobros antes de saldar.')
+
+            expected_balances = {identity: accounts[identity]['remaining_cents'] for identity in applications}
+            expected_reconciliation = {identity: {
+                key: accounts[identity][key] for key in ('undistributed_cents', 'eligible_cents')
+            } for identity in applications}
+            bank_payment_id = None
+            if bank_amount_cents:
+                bank_payment_id = settlement_id + ':bank'
+                self.record_institution_payment(payment_id=bank_payment_id, instrument_id=instrument_id,
+                    paid_at=paid.isoformat(), amount_cents=bank_amount_cents,
+                    reference=f'Liquidación individual · {user_id} · {period}')
+                for entry in sorted(pending_bank_entries,
+                                    key=lambda item:(item.get('due_date') or '9999', item['charge_key'])):
+                    apply_bank_payment(self, payment_id=bank_payment_id, charge_key=entry['charge_key'],
+                        amount_cents=entry['remaining_cents'], expected_remaining=entry['remaining_cents'],
+                        as_of=period_start)
+
+            receipt_id = settlement_id + ':person'
+            self.record_global_receipt(payment_id=receipt_id, user_id=user_id,
+                amount_cents=person_amount_cents, received_at=paid.isoformat(),
+                reference=f'Liquidación individual · {period}',
+                applications=applications, expected_balances=expected_balances,
+                expected_reconciliation=expected_reconciliation, include_future=True,
+                installment_targets=installment_targets)
+
+            result = dict(settlement_id=settlement_id, instrument_id=instrument_id, user_id=user_id,
+                period=period, bank_payment_id=bank_payment_id, bank_amount_cents=bank_amount_cents,
+                person_payment_id=receipt_id, person_amount_cents=person_amount_cents,
+                paid_at=paid.isoformat())
+            self._insert_person_audit(connection, settlement_id, 'PERSON_MONTH_SETTLEMENT_RECORDED',
+                'desktop', None, result, entity_type='person_month_settlement')
+            return result
+
+    def record_bank_month_settlement(self, *, settlement_id, instrument_id, period,
+                                     bank_amount_cents, paid_at, expected_people_cents=None):
+        """Settle monthly balances atomically. An explicit expected_people_cents selects receipts only."""
+        if not isinstance(settlement_id, str) or not settlement_id.strip():
+            raise ValueError('Falta el identificador de la liquidación.')
+        if type(bank_amount_cents) is not int or bank_amount_cents < 0:
+            raise ValueError('El pago bancario debe expresarse en centavos enteros.')
+        try:
+            period_start = date.fromisoformat(period + '-01')
+        except (TypeError, ValueError):
+            raise ValueError('Selecciona un mes válido.')
+        if period_start.strftime('%Y-%m') != period:
+            raise ValueError('Selecciona un mes válido.')
+        paid = self._parse_iso_date(paid_at, 'La fecha del pago')
+        if paid is None:
+            raise ValueError('La fecha del pago es obligatoria.')
+
+        from .bank_periods import period_forecast
+        from .bank_allocations import apply as apply_bank_payment
+
+        with self.database.transaction() as connection:
+            if not connection.in_transaction:
+                connection.execute('BEGIN IMMEDIATE')
+            previous = connection.execute(
+                "SELECT new_value FROM audit_event WHERE entity_id=? AND action='BANK_MONTH_SETTLEMENT_RECORDED'",
+                (settlement_id,)).fetchone()
+            if previous:
+                saved = json.loads(previous['new_value'])
+                if (saved.get('instrument_id') == instrument_id and saved.get('period') == period
+                        and saved.get('bank_amount_cents') == bank_amount_cents
+                        and (expected_people_cents is None or saved.get('family_amount_cents') == expected_people_cents)
+                        and saved.get('paid_at') == paid.isoformat()):
+                    return dict(saved, already_recorded=True)
+                raise ValueError('La liquidación ya existe con otros datos.')
+
+            instrument = connection.execute(
+                "SELECT id,instrument_type FROM payment_instrument WHERE id=? AND active=1",
+                (instrument_id,)).fetchone()
+            if not instrument or instrument['instrument_type'] not in ('CREDIT_CARD', 'CREDIT_LINE'):
+                raise ValueError('Selecciona una tarjeta de crédito activa.')
+
+            if expected_people_cents is not None:
+                if type(expected_people_cents) is not int or expected_people_cents <= 0 or bank_amount_cents:
+                    raise ValueError('Elige un saldo pendiente de personas sin pago bancario.')
+            else:
+                forecast = period_forecast(self, [instrument_id], period_start)
+                if not forecast['pending_complete']:
+                    raise ValueError('No se puede confirmar el mes: faltan cargos, fechas o aplicaciones bancarias por identificar.')
+                bank_entries = [entry for entry in forecast['entries']
+                                if entry.get('period_date') and entry['period_date'][:7] == period
+                                and entry['remaining_cents'] > 0]
+                expected_bank = sum(entry['remaining_cents'] for entry in bank_entries)
+                if expected_bank != bank_amount_cents:
+                    raise ValueError('El pendiente del banco no coincide con los cargos registrados de ese mes. Revisa Tarjetas antes de liquidar.')
+
+            shares = self.list_collection_items()
+            monthly = self.collection_reconciliation(as_of=period_start)
+            obligations = self.upcoming_obligations(participations=shares)
+            month_targets = {}
+            for obligation in obligations:
+                if (obligation['kind'] == 'MSI' and obligation.get('instrument_id') == instrument_id
+                        and obligation.get('period_date') and obligation['period_date'][:7] == period):
+                    target = month_targets.setdefault(obligation['receivable_id'], {})
+                    target[obligation['installment_id']] = target.get(obligation['installment_id'], 0) + obligation['amount_cents']
+
+            people = {}
+            for share in shares:
+                if share['participant_role'] not in ('PERSONAL', 'FAMILY'):
+                    continue
+                bucket = monthly.get(share['receivable_id'])
+                if not bucket or bucket.get('instrument_id') != instrument_id:
+                    continue
+                amount = bucket['current_cents']
+                if amount <= 0:
+                    continue
+                targets = month_targets.get(share['receivable_id'], {})
+                if bucket['is_msi'] and sum(targets.values()) != amount:
+                    raise ValueError('No se pudieron identificar las cuotas de ese mes; no se registró ningún pago.')
+                person = people.setdefault(share['user_id'], dict(applications={}, targets={}))
+                person['applications'][share['receivable_id']] = amount
+                if targets:
+                    person['targets'][share['receivable_id']] = targets
+
+            if expected_people_cents is not None and sum(sum(plan['applications'].values()) for plan in people.values()) != expected_people_cents:
+                raise ValueError('El pendiente cambió. Actualiza las cuentas antes de marcar el pago.')
+            if bank_amount_cents == 0 and not people:
+                raise ValueError('La tarjeta y las cuentas de ese mes ya están saldadas.')
+
+            bank_payment_id = None
+            if bank_amount_cents:
+                bank_payment_id = settlement_id + ':bank'
+                self.record_institution_payment(payment_id=bank_payment_id, instrument_id=instrument_id,
+                    paid_at=paid.isoformat(), amount_cents=bank_amount_cents,
+                    reference='Liquidación mensual ' + period)
+                for entry in sorted(bank_entries, key=lambda item:(item.get('due_date') or '9999',item['charge_key'])):
+                    apply_bank_payment(self, payment_id=bank_payment_id, charge_key=entry['charge_key'],
+                        amount_cents=entry['remaining_cents'], expected_remaining=entry['remaining_cents'],
+                        as_of=period_start)
+
+            family_payment_ids = []
+            family_amount_cents = 0
+            for user_id, plan in sorted(people.items()):
+                accounts = {item['receivable_id']: item for item in self.person_receipt_accounts(
+                    user_id, include_future=True)}
+                identities = set(plan['applications'])
+                if not identities.issubset(accounts):
+                    raise ValueError('Las cuentas familiares cambiaron; revisa nuevamente el mes.')
+                expected_balances = {identity: accounts[identity]['remaining_cents'] for identity in identities}
+                expected_reconciliation = {identity: {
+                    key: accounts[identity][key] for key in ('undistributed_cents', 'eligible_cents')
+                } for identity in identities}
+                amount = sum(plan['applications'].values())
+                receipt_id = settlement_id + ':person:' + user_id
+                self.record_global_receipt(payment_id=receipt_id, user_id=user_id,
+                    amount_cents=amount, received_at=paid.isoformat(),
+                    reference='Liquidación mensual ' + period,
+                    applications=plan['applications'], expected_balances=expected_balances,
+                    expected_reconciliation=expected_reconciliation, include_future=True,
+                    installment_targets=plan['targets'])
+                family_payment_ids.append(receipt_id)
+                family_amount_cents += amount
+
+            result = dict(settlement_id=settlement_id, instrument_id=instrument_id, period=period,
+                bank_payment_id=bank_payment_id, bank_amount_cents=bank_amount_cents,
+                family_payment_ids=family_payment_ids, family_amount_cents=family_amount_cents,
+                family_people=len(family_payment_ids), paid_at=paid.isoformat())
+            self._insert_person_audit(connection, settlement_id, 'BANK_MONTH_SETTLEMENT_RECORDED',
+                'desktop', None, result, entity_type='bank_month_settlement')
+            return result
+
     def is_global_receipt(self, payment_id):
         return bool(self.database.connection.execute(
-            "SELECT 1 FROM audit_event WHERE entity_id=? AND action='GLOBAL_RECEIPT_RECORDED'", (payment_id,)).fetchone())
+            "SELECT 1 FROM audit_event WHERE entity_id=? AND action IN ('GLOBAL_RECEIPT_RECORDED','RECEIPT_DESTINATION_ASSIGNED')", (payment_id,)).fetchone())
+
+    def person_unapplied_receipts(self, user_id):
+        """Available money from active receipts, never a discount or new income."""
+        return [dict(row) for row in self.database.connection.execute(
+            "SELECT p.id,p.received_at,p.reference,p.amount_cents, "
+            "p.amount_cents-COALESCE(SUM(CASE WHEN a.application_status='ACTIVE' THEN a.amount_cents ELSE 0 END),0) credit_cents "
+            "FROM user_payment p LEFT JOIN receipt_application a ON a.payment_id=p.id "
+            "WHERE p.user_id=? AND p.payment_status='ACTIVE' GROUP BY p.id HAVING credit_cents>0 "
+            "ORDER BY p.received_at,p.id", (user_id,))]
+
+    def use_person_credit(self, *, payment_id, receivable_id, amount_cents, expected_credit_cents, installment_id=None):
+        if type(amount_cents) is not int or amount_cents<=0:
+            raise ValueError('El importe debe ser positivo y expresado en centavos.')
+        with self.database.transaction() as connection:
+            if not connection.in_transaction:
+                connection.execute('BEGIN IMMEDIATE')
+            payment = connection.execute('SELECT user_id FROM user_payment WHERE id=?',(payment_id,)).fetchone()
+            credit = next((r for r in self.person_unapplied_receipts(payment['user_id']) if r['id']==payment_id),None) if payment else None
+            if not credit or credit['credit_cents']!=expected_credit_cents:
+                raise ValueError('El saldo a favor cambió; revisa nuevamente.')
+            if amount_cents>credit['credit_cents']:
+                raise ValueError('El importe supera el saldo a favor.')
+            if installment_id:
+                target=next((i for i in self.upcoming_obligations() if i['kind']=='MSI' and i['installment_id']==installment_id
+                             and i['receivable_id']==receivable_id and i['user_id']==payment['user_id']),None)
+                if not target or amount_cents>target['amount_cents']:
+                    raise ValueError('La mensualidad cambió o el importe supera su pendiente.')
+            self.apply_receipt(payment_id,receivable_id,amount_cents)
+            if installment_id:
+                self._insert_person_audit(connection,payment_id,'RECEIPT_DESTINATION_ASSIGNED','desktop',None,
+                    dict(installment_targets={receivable_id:{installment_id:amount_cents}}),entity_type='receipt')
 
     def record_receipt(
         self,
@@ -3092,6 +4080,7 @@ class FinanceRepository:
         amount_cents: int,
         reference: str | None = None,
         actor: str = "desktop",
+        keep_surplus: bool = False,
     ) -> None:
         if amount_cents <= 0:
             raise ValueError("El abono debe ser mayor que cero.")
@@ -3104,7 +4093,8 @@ class FinanceRepository:
             ).fetchone()
             if row is None or row["payment_status"] == "CANCELLED":
                 raise ValueError("El abono seleccionado no existe o está anulado.")
-            if self.is_global_receipt(payment_id) and amount_cents != row['amount_cents']:
+            global_receipt=self.is_global_receipt(payment_id)
+            if global_receipt and amount_cents != row['amount_cents']:
                 raise ValueError('En un abono global puedes editar fecha y referencia. Para cambiar el importe o distribución, anula el abono completo y registra el correcto; se conserva la auditoría.')
             applications = connection.execute(
                 """
@@ -3115,19 +4105,28 @@ class FinanceRepository:
                 (payment_id,),
             ).fetchall()
             application_change = None
-            if len(applications) == 1 and int(row["amount_cents"]) == int(applications[0]["amount_cents"]):
+            if not global_receipt and len(applications) == 1 and amount_cents!=row['amount_cents'] and (keep_surplus or int(row["amount_cents"]) == int(applications[0]["amount_cents"])):
                 application = applications[0]
                 self._require_active_receivable(connection, application["receivable_id"])
                 account = next(i for i in self.list_collection_items()
                                if i['receivable_id'] == application['receivable_id'])
                 others = self._active_receipts_total(connection, application['receivable_id'], payment_id)
-                if amount_cents + int(others) > int(account["sale_cents"]):
+                applied=amount_cents
+                if keep_surplus:
+                    applied=min(amount_cents,max(0,int(account['sale_cents'])-int(others)))
+                    scope=self.collection_reconciliation()[application['receivable_id']]
+                    order=self.get_order(account['order_id']) if account.get('order_id') else None
+                    if scope['is_msi'] or (order and order['purchase_mode']=='MSI'):
+                        applied=min(applied,max(0,scope['current_cents']+scope['overdue_cents']+application['amount_cents']))
+                    if row['amount_cents']>application['amount_cents']:
+                        applied=min(applied,application['amount_cents']+max(0,amount_cents-row['amount_cents']))
+                if applied + int(others) > int(account["sale_cents"]):
                     raise ValueError("El abono excede la participación pendiente.")
                 connection.execute("UPDATE receipt_application SET amount_cents = ? "
                                    "WHERE payment_id = ? AND receivable_id = ? AND application_status = 'ACTIVE'",
-                                   (amount_cents, payment_id, application["receivable_id"]))
+                                   (applied, payment_id, application["receivable_id"]))
                 application_change = {"receivable_id": application["receivable_id"],
-                                      "old_amount_cents": application["amount_cents"], "new_amount_cents": amount_cents}
+                                      "old_amount_cents": application["amount_cents"], "new_amount_cents": applied}
             elif amount_cents < sum(int(a["amount_cents"]) for a in applications):
                 raise ValueError(
                     "No puedes reducir el abono por debajo de lo ya aplicado."

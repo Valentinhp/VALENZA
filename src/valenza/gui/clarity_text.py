@@ -1,9 +1,9 @@
-"""Presentation only: explain the existing, distinct monthly calculations."""
+"""Shared explanation of the monthly basis used by Home and Cards."""
 MONTHLY_BASES_EXPLANATION = (
-    'Por qué puede diferir de la otra pantalla: Inicio muestra el pendiente actual atribuido al mes '
-    'después de separar cuotas futuras, anteriores y sin fecha; los pagos bancarios ya están descontados. '
-    'Tarjetas muestra lo programado para vencer en el mes, antes de pagos, y separa los pagos aplicados '
-    'y el pendiente identificado. Un pago sin asignar puede reducir la deuda total sin indicar qué mes cubre. '
-    'Son conceptos distintos: no deben coincidir necesariamente ni sumarse entre sí. '
-    'Ninguno sustituye el pago oficial informado por el banco.'
+    'Inicio y Tarjetas agrupan los cargos por el mes de corte. La fecha límite de pago se conserva como referencia. La programación antes de pagos '
+    'y el pendiente después de aplicaciones se muestran por separado. Para la misma cuenta, periodo y '
+    'base, ambas pantallas coinciden. Un pago sin asignar reduce la deuda total sin indicar qué mes cubre: '
+    'hay que revisar su destino. Los anteriores, futuros y saldos sin fecha se conservan separados. '
+    'El mes está incluido en la deuda total; no se suma otra vez. La referencia manual del banco '
+    'conserva su fecha y alcance, y una estimación no sustituye su estado de cuenta.'
 )

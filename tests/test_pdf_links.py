@@ -29,7 +29,7 @@ def test_native_topup_import_subscription_link_duplicate_and_pdf(repository,tmp_
     output=tmp_path/'person.pdf'; write_family_pdf(statement,output)
     with pymupdf.open(output) as doc:
         result=''.join(page.get_text() for page in doc)
-    assert 'Recarga Telcel' in result and 'suscripciones' in result and '$200.00 MXN' in result
+    assert 'Recarga Telcel' in result and 'suscripciones' in result.lower() and '$200.00 MXN' in result
     assert statement['remaining_cents']==repository.people_debt_summary()[0]['remaining_cents']
     assert len(statement['forecasts'])==1 and statement['forecasts'][0]['due_date']=='2026-10-10'
 

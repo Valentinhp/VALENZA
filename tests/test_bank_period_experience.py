@@ -33,9 +33,9 @@ def calendar(repo):
     ('2026-12',100000,900000,200000), ('2027-01',100000,800000,300000)])
 def test_twelve_msi_periods_never_duplicate_principal(repository, period, current, future, previous):
     calendar(repository)
-    purchase(repository, dates=twelve_dates())
+    purchase(repository, dates=twelve_dates(start=11))
     before = financial_snapshot(repository)
-    result = repository.list_bank_comparisons(as_of=date.fromisoformat(period+'-01'))[0]
+    result = repository.list_bank_comparisons(as_of=date.fromisoformat(period+'-28'))[0]
     forecast = result['monthly_forecast']
     assert result['calculated_cents'] == 1200000
     assert result['current_month_cents'] == forecast['current_cents'] == current
@@ -68,8 +68,8 @@ def test_unconfirmed_previous_and_partial_payments_do_not_fake_monthly_net(repos
 
 def test_normal_orders_use_purchase_calendar_not_residual_total(repository):
     calendar(repository)
-    purchase(repository, dates=twelve_dates())
-    purchase(repository, key='normal-current', amount=20000, purchased='2026-09-01')
+    purchase(repository, dates=twelve_dates(start=11))
+    purchase(repository, key='normal-current', amount=20000, purchased='2026-09-25')
     purchase(repository, key='normal-old', amount=30000, purchased='2026-08-01')
     purchase(repository, key='normal-future', amount=40000, purchased='2026-10-21')
     account = repository.list_bank_comparisons(as_of=date(2026,10,1))[0]
@@ -127,7 +127,7 @@ def test_guided_month_ui_privacy_keyboard_and_period_selection(repository, tmp_p
     window.dashboard_period_picker.setDate(QDate(2026,10,1))
     amount=lambda widget:widget.findChild(QLabel,'summaryAmount').text()
     assert amount(window.dashboard_debt)=='$1,000.00 MXN'
-    assert amount(window.dashboard_msi)=='$12,000.00 MXN'
+    assert amount(window.dashboard_msi)=='$1,000.00 MXN'
     assert '$11,000.00 MXN' in window.dashboard_monthly_installments.text()
     assert window.dashboard_period_picker.date().toString('yyyy-MM') == '2026-10'
     window.grab().save(str(tmp_path/'inicio.png'))

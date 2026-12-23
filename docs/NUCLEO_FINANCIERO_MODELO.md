@@ -78,7 +78,6 @@ El modelo de dominio ya cubre esas relaciones, pero falta diseñar su persistenc
 - restauración y pruebas de integridad.
 
 Este incremento no registra movimientos financieros automáticamente y no conecta el OCR con el núcleo. Todavía no es seguro generar migraciones hasta probar el repositorio transaccional sobre este modelo completo.
-
 ## Contradicciones documentales observadas
 
 Las menciones históricas que marcaban D-019 como pendiente quedan superadas por ADR-003. Las reglas de este módulo siguen ADR-001, ADR-002 y ADR-003; no se introdujeron reglas financieras nuevas. Las pruebas sintéticas no constituyen validación de D-032 ni sustituyen evidencia real.

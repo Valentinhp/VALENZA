@@ -1,6 +1,3 @@
-import hashlib
-import json
-
 import pymupdf
 import pytest
 from PySide6.QtWidgets import QLabel, QPushButton
@@ -51,6 +48,7 @@ def test_shared_result_encrypted_read_only(repository, tmp_path, destination, li
     app.setFont(QFont(QFontDatabase.applicationFontFamilies(font)[0], 10))
     window = MainWindow(database=repo.database, test_mode=True)
     window.resize(1100, 760); window.show(); app.processEvents()
+    window.dashboard_complete_toggle.setChecked(True)
     assert not window.dashboard_summary_toggle.isChecked()
     assert window.dashboard_expected.isVisible() and window.dashboard_discount.isVisible()
     assert window.dashboard_result_toggle.isVisible()
@@ -59,7 +57,10 @@ def test_shared_result_encrypted_read_only(repository, tmp_path, destination, li
     window.dashboard_privacy.click(); app.processEvents()
     assert format_money(abs(projection['result_cents'])) in window.dashboard_expected.text()
     assert result_label(projection['result_cents']) in window.dashboard_expected.text()
-    assert window.dashboard_discount.findChild(QLabel, 'summaryAmount').text() == format_money(projection['discount_cents'])
+    from valenza.gui.personal_payment import personal_payment
+    payment=personal_payment(repo,window._forecast_date())
+    expected_discount=format_money(repo.database.connection.execute("SELECT COALESCE(SUM(discount_cents),0) FROM order_record WHERE order_status='ACTIVE' AND substr(ordered_at,1,7)=?",(window._forecast_date().strftime('%Y-%m'),)).fetchone()[0])
+    assert window.dashboard_discount.findChild(QLabel, 'summaryAmount').text() == expected_discount
     window.grab().save(str(tmp_path / 'inicio.png'))
     window.dashboard_result_toggle.click(); app.processEvents()
     detail = window.dashboard_result_details.toPlainText()
@@ -83,19 +84,19 @@ def test_shared_result_encrypted_read_only(repository, tmp_path, destination, li
     window.close()
 
 
-def test_family_pdf_identical_to_previous_renderer(repository, tmp_path):
-    # Golden hashes captured from HEAD's renderer using this encrypted synthetic case.
-    # Text includes positions and styles; pixels include the unchanged presentation.
+def test_family_pdf_approved_layout_preserves_adjusted_balance(repository, tmp_path):
     repository.create_order(**purchase_args(destination='wallet'))
     statement = repository.family_statement('mama')
     before = snapshot(repository)
     new_path = tmp_path/'family.pdf'
     write_report(statement, new_path, issued_at='2026-10-13', repository=repository)
     with pymupdf.open(new_path) as new:
-        content = json.dumps([p.get_text('dict') for p in new],sort_keys=True,ensure_ascii=False,default=lambda b:b.hex()).encode()
-        assert hashlib.sha256(content).hexdigest() == '2121baff688bad132127e7ad4f80a7570ed20061f6650f28a2a5071140a20201'
-        assert [hashlib.sha256(p.get_pixmap().samples).hexdigest() for p in new] == [
-            '0c2ef6db5d8c8d1a8df60a3de43cc73c02c99ac5a3bf5f62697626c92f59fda4']
+        text = '\n'.join(page.get_text() for page in new)
+        assert 'Saldo total pendiente' in new[0].get_text()
+        assert 'Te falta pagar de este pedido: $21.22 MXN' in text
+        assert 'Diferencias asumidas' in text  # Only the refund responsibility remains; no bank period is invented.
+        assert 'Tu resultado personal previsto' not in text
+        assert all('Finanzas compartidas' in page.get_text() for page in new)
     assert snapshot(repository) == before
 
 
@@ -112,7 +113,7 @@ def test_sign_and_owner_relationship_with_arbitrary_names(repository,tmp_path,fa
     with pymupdf.open(path) as doc:
         text=''.join(p.get_text() for p in doc)
         assert 'Resultado personal previsto '+result_label(expected) in text
-        assert '-$' not in text
+        assert 'Menos: total de descuentos: -$20.00 MXN' in text
 
 
 def test_multiple_operations_compact_home_matches_owner_pdf(repository,tmp_path):
@@ -127,6 +128,7 @@ def test_multiple_operations_compact_home_matches_owner_pdf(repository,tmp_path)
     app.setFont(QFont(QFontDatabase.applicationFontFamilies(font)[0],10))
     window=MainWindow(database=repository.database,test_mode=True)
     window.resize(680,600); window.show(); app.processEvents()
+    window.dashboard_complete_toggle.setChecked(True)
     assert window.dashboard_expected.isVisible() and window.dashboard_result_toggle.isVisible()
     assert not window.dashboard_scroll.horizontalScrollBar().isVisible()
     window.dashboard_privacy.click(); app.processEvents()

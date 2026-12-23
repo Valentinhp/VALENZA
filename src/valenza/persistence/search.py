@@ -36,12 +36,15 @@ def search_records(repository, query, *, limit=5, budget_ms=180):
             imported AS (
                 SELECT entity_id, new_value, ROW_NUMBER() OVER (PARTITION BY entity_id ORDER BY occurred_at DESC, rowid DESC) n
                 FROM audit_event WHERE action='PDF_IMPORTED')
-            SELECT o.id, o.merchant title, o.ordered_at date, p.alias context, '' parent_id,
+            , titles AS (SELECT entity_id, json_extract(new_value,'$.title') name, MAX(rowid)
+                        FROM audit_event WHERE action='ORDER_TITLE' GROUP BY entity_id)
+            SELECT o.id, COALESCE(t.name,o.merchant) title, o.ordered_at date, p.alias context, '' parent_id,
                 CASE WHEN o.order_status='CANCELLED' THEN 'Anulado' ELSE 'Pedido' END state,
-                o.merchant || ' ' || p.alias || ' ' || COALESCE((SELECT group_concat(json_extract(j.value,'$.description'),' ')
+                COALESCE(t.name,'') || ' ' || o.merchant || ' ' || p.alias || ' ' || COALESCE((SELECT group_concat(json_extract(j.value,'$.description'),' ')
                     FROM json_each(CASE WHEN m.entity_id IS NOT NULL THEN m.new_value
                         ELSE COALESCE(json_extract(e.new_value,'$.products'),'[]') END) j),'') search_text
             FROM order_record o JOIN payment_instrument p ON p.id=o.instrument_id
+            LEFT JOIN titles t ON t.entity_id=o.id
             LEFT JOIN manual m ON m.entity_id=o.id AND m.n=1
             LEFT JOIN imported e ON e.entity_id=o.id AND e.n=1"""),
         ('purchase', 'Compras históricas', """SELECT p.id, p.merchant title, p.purchased_at date,

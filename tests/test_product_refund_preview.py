@@ -57,6 +57,60 @@ def configure_repurchase(dialog):
     return editor
 
 
+def test_refund_management_undo_edit_and_delete(preview, monkeypatch):
+    from valenza.gui.pdf_import import RefundManagementDialog, ExistingOrderRefundDialog
+    dialog, repo, errors = preview
+    configure_refund(dialog)
+    dialog.save()
+    order = repo.list_orders()[0]
+    manager = RefundManagementDialog(repo, order['id'])
+    assert manager.pending_button.isEnabled()
+    assert 'Acreditada' in manager.detail.toPlainText()
+    monkeypatch.setattr(QMessageBox, 'question', lambda *args: QMessageBox.StandardButton.Yes)
+    manager.undo_credit()
+    assert not errors
+    assert manager.current()['status'] == 'PENDING'
+    assert not manager.pending_button.isEnabled()
+    edit = ExistingOrderRefundDialog(repo, repo.get_order(order['id']), refund=manager.current())
+    assert edit.editor.amount.text() == '186.57'
+    assert edit.editor.status.currentData() == 'PENDING'
+    edit.editor.status.setCurrentIndex(edit.editor.status.findData('ACCREDITED'))
+    edit.editor.accredited_at.setText('2026-10-15')
+    edit.save()
+    assert not errors
+    manager.reload()
+    assert manager.current()['accredited_at'] == '2026-10-15'
+    manager.delete_refund()
+    assert not errors and manager.current() is None
+    assert repo.list_product_refunds(order['id']) == []
+    manager.close()
+    edit.close()
+
+
+def test_cancelled_accredited_refund_does_not_block_corrected_pending_import(preview, monkeypatch):
+    dialog, repo, errors = preview
+    editor = configure_refund(dialog, credited=True)
+    dialog.save()
+    assert not errors
+    original = repo.list_orders()[0]['id']
+    dialog.update_totals()
+    assert dialog.refund_preview_data['existing_refund']
+    repo.cancel_order(original, reason='Corregir acreditación capturada por error')
+    editor.status.setCurrentIndex(editor.status.findData('PENDING'))
+    dialog.update_totals()
+    assert not dialog.refund_preview_data['existing_refund']
+    assert dialog.refund_preview_data['existing_applied'] == 0
+    assert 'Esta devolución ya está registrada.' not in editor.outcome.toPlainText()
+    monkeypatch.setattr(QMessageBox, 'question', lambda *args: QMessageBox.StandardButton.Yes)
+    dialog.save()
+    assert not errors
+    active = repo.list_orders()
+    assert len(active) == 1 and active[0]['id'] != original
+    assert repo.list_product_refunds(active[0]['id'])[0]['status'] == 'PENDING'
+    card = next(c for c in repo.list_card_summaries() if c['instrument_id'] == 'card')
+    assert card['remaining_cents'] == 54258
+
+
 def test_personal_difference_family_repurchase_preview_matches_saved_result(preview, tmp_path):
     dialog, repo, errors = preview
     editor = configure_repurchase(dialog)

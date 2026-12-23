@@ -1,5 +1,5 @@
-"""Original Home monthly residual, independent of the newer Cards forecast."""
-from valenza.finance.monthly import month_totals
+"""Home uses the same statement-cut forecast as Cards."""
+from valenza.persistence.bank_periods import period_forecast
 from valenza.gui.warm_finance import period_label
 from valenza.gui.clarity_text import MONTHLY_BASES_EXPLANATION
 
@@ -17,26 +17,27 @@ def home_month_summary(repository, comparisons, as_of):
                 continue
             seen.add(member)
             card = cards[member]
-            # Same pending installment buckets as list_card_summaries at session
-            # start, using the selected month without reconstructing past balances.
-            buckets = month_totals([dict(due_date=i['due_date'],amount_cents=i['remaining_cents'])
-                                   for i in repository.list_installments(member)], as_of)
-            debt = int(card['remaining_cents'])  # Already includes all active bank payments.
-            # Exact original formula. Clamp per instrument BEFORE grouping lines.
-            row['current_cents'] += max(0, debt-buckets['future_cents']
-                                       -buckets['overdue_cents']-buckets['undated_cents'])
-            row['debt_cents'] += debt
-            row['msi_month_cents'] += buckets['current_cents']
-            for key in ('future_cents','overdue_cents','undated_cents'):
-                row[key] += buckets[key]
+            buckets = period_forecast(repository, [member], as_of)
+            row['current_cents'] += buckets['pending_identified_cents']
+            row['debt_cents'] += int(card['remaining_cents'])
+            row['msi_month_cents'] += sum(e['remaining_cents'] for e in buckets['entries']
+                if e['kind']=='MSI' and e['period_date'] and e['period_date'][:7]==as_of.strftime('%Y-%m'))
+            row['future_cents'] += buckets['future_pending_cents']
+            row['overdue_cents'] += buckets['overdue_cents']
+            row['undated_cents'] += buckets['undated_cents']
+            row['pending_complete'] = row.get('pending_complete', True) and buckets['pending_complete']
+            row.setdefault('warnings', []).extend(buckets['warnings'])
         accounts.append(row)
     summary = {key:sum(a[key] for a in accounts) for key in fields}
-    return dict(summary,period=as_of.strftime('%Y-%m'),basis='initial_home_residual',accounts=accounts)
+    return dict(summary,period=as_of.strftime('%Y-%m'),basis='scheduled_cut_v1',accounts=accounts,
+                pending_complete=all(a.get('pending_complete', True) for a in accounts))
 
 
 def home_month_text(summary, money):
     return (f"{period_label(summary['period'])} · desglose del pendiente mensual.\n"
-            f"MSI futuros separados: {money(summary['future_cents'])} · Cuotas anteriores: {money(summary['overdue_cents'])} · Cuotas sin fecha: {money(summary['undated_cents'])}\n"
-            'La deuda pendiente ya descuenta los pagos bancarios; no se restan otra vez. '
+            f"Vencimientos futuros separados: {money(summary['future_cents'])} · Anteriores: {money(summary['overdue_cents'])} · Sin vencimiento: {money(summary['undated_cents'])}\n"
+            'Solo cargos del corte del mes y pagos con aplicación identificada. '
+            + ('Pendiente incompleto: revisa cargos sin fecha o pagos/créditos sin asignar. '
+               if not summary.get('pending_complete', True) else '') +
             'Este indicador no sustituye el importe oficial informado por el banco.\n'
             + MONTHLY_BASES_EXPLANATION)

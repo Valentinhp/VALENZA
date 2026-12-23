@@ -1,4 +1,8 @@
-# Previsión mensual por vencimiento — criterio vigente
+# Previsión mensual por vencimiento — criterio anterior
+
+> Desde el 29 de octubre de 2026 la agrupación usa el mes de corte por indicación
+> del usuario. Véase [CORTE_MENSUAL.md](CORTE_MENSUAL.md). Este documento conserva
+> la definición anterior por vencimiento.
 
 Este documento sustituye las definiciones de mensualidad de Inicio en
 INICIO_TOTAL_MENSUAL.md y en las primeras versiones de

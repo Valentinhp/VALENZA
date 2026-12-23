@@ -20,8 +20,8 @@ def forecast(repo, period='2026-10'):
 
 def seed(repo):
     calendar(repo)
-    purchase(repo, dates=twelve_dates())
-    purchase(repo,key='normal',amount=150000,purchased='2026-09-05')
+    purchase(repo, dates=twelve_dates(start=11))
+    purchase(repo,key='normal',amount=150000,purchased='2026-09-25')
 
 
 @pytest.mark.parametrize('paid_at', ['2026-09-15','2026-10-25'])
@@ -42,7 +42,7 @@ def test_scheduled_not_reduced_by_payments_before_or_after_cut(repository,paid_a
 
 def test_missing_calendar_no_invented_month_and_unassigned_payment_incomplete(repository):
     purchase(repository,dates=twelve_dates())
-    purchase(repository,key='normal',amount=150000,purchased='2026-09-05')
+    purchase(repository,key='normal',amount=150000,purchased='2026-09-25')
     repository.record_institution_payment(payment_id='bank',instrument_id='card',amount_cents=40000,paid_at='2026-10-15')
     f=forecast(repository)
     assert f['scheduled_cents']==100000 and f['undated_cents']==150000
@@ -56,7 +56,7 @@ def test_discount_and_refund_only_change_own_bank_total_not_scheduled(repository
     calendar(repository)
     repository.create_order(**purchase_args(destination=destination))
     before=financial_snapshot(repository)
-    f=forecast(repository,'2026-11')
+    f=forecast(repository,'2026-10')
     assert f['scheduled_cents']==54258 and f['breakdown']['NORMAL']==54258
     assert f['credits_applied_cents']==0  # No monthly credit application exists; do not invent it.
     assert f['pending_identified_cents']==54258
@@ -69,26 +69,26 @@ def test_discount_and_refund_only_change_own_bank_total_not_scheduled(repository
 def test_pending_refund_and_wallet_repurchase_preserve_financial_sources(repository):
     calendar(repository)
     repository.create_order(**purchase_args(status='PENDING',destination='wallet'))
-    f=forecast(repository,'2026-11')
+    f=forecast(repository,'2026-10')
     assert f['scheduled_cents']==54258 and f['credits_applied_cents']==0
     # Separate isolated case for accredited Wallet replacement.
     refund=repository.list_product_refunds('order')[0]
     repository.confirm_product_refund(refund['id'],accredited_at='2026-10-10')
     repository.register_refund_repurchase(refund['id'],repurchase_proposal())
     before=financial_snapshot(repository)
-    assert forecast(repository,'2026-11')['scheduled_cents']==54258
+    assert forecast(repository,'2026-10')['scheduled_cents']==54258
     assert next(c for c in repository.list_card_summaries() if c['instrument_id']=='wallet')['wallet_balance_cents']==5658
     assert financial_snapshot(repository)==before
 
 
 def test_year_rollover_and_interest_not_duplicated(repository):
     calendar(repository)
-    purchase(repository,dates=twelve_dates(start=13))
-    purchase(repository,key='normal',amount=150000,purchased='2026-12-05')
+    purchase(repository,dates=twelve_dates(start=14))
+    purchase(repository,key='normal',amount=150000,purchased='2026-12-25')
     assert forecast(repository,'2026-12')['scheduled_cents']==0
     assert forecast(repository,'2027-01')['scheduled_cents']==250000
     assert forecast(repository,'2027-01')['msi_future_cents']==1100000
-    assert forecast(repository,'2027-02')['confirmed_overdue_cents']==100000
+    assert forecast(repository,'2027-02')['previous_unconfirmed_cents']==250000
 
 
 def test_financing_interest_once_and_dated_extra_fee(repository):
@@ -96,8 +96,8 @@ def test_financing_interest_once_and_dated_extra_fee(repository):
     repository.create_order(order_id='interest',ordered_at='2026-09-05',merchant='Sintético',instrument_id='card',
                             original_cents=120000,discount_cents=0,charged_cents=120000,
                             allocations=({'user_id':'owner','amount_cents':120000},),purchase_mode='MSI',
-                            financing_specs=twelve_dates(),interest_cents=1200)
-    repository.add_institution_movement('fee','card','2026-09-05','COMMISSION',1000,'Comisión sintética')
+                            financing_specs=twelve_dates(start=11),interest_cents=1200)
+    repository.add_institution_movement('fee','card','2026-09-25','COMMISSION',1000,'Comisión sintética')
     f=forecast(repository)
     assert f['scheduled_cents']==11100 and f['breakdown']==dict(NORMAL=0,MSI=10100,OTHER=1000)
     assert repository.list_bank_comparisons()[0]['calculated_cents']==122200
@@ -118,7 +118,7 @@ def test_old_schema2_snapshot_not_recalculated_and_new_official_snapshot_frozen(
     assert 'Calendario Valenza al guardar: $2,100.00 MXN' in old_text
     repository.record_bank_balance('card',240000,now,balance_type='NO_INTEREST',period='2026-10')
     saved=next(q for q in repository.list_bank_reconciliation_history() if q['schema']==4)
-    assert saved['orientative_difference_cents'] is None and saved['difference_cents'] is None
+    assert saved['orientative_difference_cents'] == -10000 and saved['difference_cents'] is None
     assert saved['monthly_forecast']['scheduled_cents']==250000
     frozen=json.dumps(saved,sort_keys=True)
     repository.record_institution_payment(payment_id='later',instrument_id='card',amount_cents=10000,paid_at='2026-11-01')
@@ -170,7 +170,7 @@ def test_home_original_and_cards_forecast_keep_manual_bank_reference(repository,
     assert 'No se calcula una diferencia' in window.bank_query_feedback.text()
     window.bank_period_picker.setDate(QDate(2026,11,1))
     assert 'Lo que pide el banco' not in window.dashboard_month_accounts.text()
-    assert window.dashboard_debt.findChild(QLabel,'summaryAmount').text()=='$2,500.00 MXN'
+    assert window.dashboard_debt.findChild(QLabel,'summaryAmount').text()=='$1,000.00 MXN'
     assert window.card_summary_cards[1].findChild(QLabel,'summaryAmount').text()=='$1,000.00 MXN'
     assert financial_snapshot(repository)==before
     window.close(); app.processEvents()
@@ -179,14 +179,15 @@ def test_home_original_and_cards_forecast_keep_manual_bank_reference(repository,
 def test_cards_partial_forecast_preserved_while_home_initial_total_is_restored(repository):
     # Without any configured calendar, only MSI can be dated.
     purchase(repository,dates=twelve_dates())
-    purchase(repository,key='normal',amount=150000,purchased='2026-09-05')
+    purchase(repository,key='normal',amount=150000,purchased='2026-09-25')
     before=financial_snapshot(repository)
     f=forecast(repository)
     assert f['scheduled_cents']==100000 and f['undated_cents']==150000
     app=create_application([])
     window=MainWindow(database=repository.database,test_mode=True)
     window.dashboard_period_picker.setDate(QDate(2026,10,1))
-    assert window.dashboard_debt.findChild(QLabel,'summaryAmount').text()=='$2,500.00 MXN'
+    assert window.dashboard_bank_payments.data['rows'][0]['month_cents'] is None
+    assert '$1,000.00 MXN' in window.dashboard_debt.findChild(QLabel,'summaryAmount').text()
     assert 'No sustituye el pago informado por el banco' in window.dashboard_period_note.text()
     window._show_page(window.PAGES.index('Tarjetas'))
     row=next(r for r in range(window.cards_table.rowCount()) if window.cards_table.item(r,12).text()=='card')
@@ -197,8 +198,8 @@ def test_cards_partial_forecast_preserved_while_home_initial_total_is_restored(r
 
 
 def test_current_configured_rules_estimate_older_normal_purchase_without_reconfirmation(repository):
-    purchase(repository,dates=twelve_dates())
-    purchase(repository,key='normal',amount=150000,purchased='2026-09-05')
+    purchase(repository,dates=twelve_dates(start=11))
+    purchase(repository,key='normal',amount=150000,purchased='2026-09-25')
     repository.save_instrument_calendar(calendar_id='late-calendar',instrument_id='card',
         effective_from='2026-10-01',closing_day=20,due_day=10)
     before=financial_snapshot(repository)

@@ -33,6 +33,10 @@ def test_cobros_layout_preserves_finance(tmp_path, count):
     window.show()
     app.processEvents()
     changes = db.connection.total_changes
+    assert not window.collection_archive.isVisible()
+    window.collection_archive_toggle.click()
+    app.processEvents()
+    assert window.collection_archive.isVisible()
     assert window.collection_items.rowCount() == count*2
     assert window.collection_items.height() < 360
     assert window.collection_personal_card.findChild(QLabel,'summaryAmount').text() == format_money(count*5000)

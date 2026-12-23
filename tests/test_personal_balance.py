@@ -101,7 +101,8 @@ def test_compact_home_bank_query_and_manual_form(repository, monkeypatch, tmp_pa
     assert '$338.71 MXN' in window.dashboard_net_pending.text()
     assert '$379.93 MXN' in window.dashboard_expected.text()
     assert '$0.00 MXN' in window.dashboard_received.text()
-    assert window.dashboard_debt.findChild(QLabel, 'summaryAmount').text() == '$1,141.58 MXN'
+    assert 'Por revisar' in window.dashboard_debt.findChild(QLabel, 'summaryAmount').text()
+    assert window.dashboard_bank_payments.data['total_cents']==114158
     assert 'No sustituye el pago informado por el banco' in window.dashboard_period_note.text()
     assert window.dashboard_cards.rowCount() == 2
     assert all(window.dashboard_cards.item(row, 2).text() == 'Sin consulta' for row in range(2))

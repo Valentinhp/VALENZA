@@ -24,7 +24,7 @@ def forecast_notice(forecast):
 
 
 def forecast_text(forecast, money):
-    if forecast.get('basis') == 'scheduled_due_v1':
+    if forecast.get('basis') in ('scheduled_due_v1','scheduled_cut_v1'):
         b = forecast['breakdown']
         status = ' · incompleto' if not forecast['pending_complete'] else ' · según aplicaciones registradas'
         amount_label = 'Parte identificada' if forecast['undated_cents'] else 'Programación vigente antes de pagos'
@@ -62,8 +62,17 @@ def reported_text(query, money):
     return labels[query['balance_type']]+money(query['amount_cents'])
 
 
+def query_cut_period(query):
+    if query.get('closing_date'):
+        return query['closing_date'][:7]
+    if (query.get('monthly_forecast') or {}).get('basis')=='scheduled_cut_v1':
+        return query.get('period')
+    # Old due-month references without a cut cannot be safely relabelled.
+    return None
+
+
 def official_period_query(history, account, period):
-    candidates = [q for q in history if q.get('period')==period
+    candidates = [q for q in history if query_cut_period(q)==period
                   and q['balance_type'] in ('NO_INTEREST','MINIMUM')
                   and q['account_id']==account['account_id']
                   and sorted(q.get('members',[]))==sorted(account['members'])]
@@ -74,7 +83,7 @@ def official_text(query, money, *, compact=False):
     if not query:
         return ''
     text = (f"Lo que pide el banco: {money(query['amount_cents'])} · {BALANCE_TYPES[query['balance_type']]} "
-            f"· {period_label(query['period'])} · capturado manualmente")
+            f"· {period_label(query_cut_period(query) or query['period'])} · capturado manualmente")
     return text if compact else text+f", consulta {date_label(query['consulted_at'])}"
 
 
@@ -82,9 +91,11 @@ def monthly_comparison_text(forecast, amount, balance_type, money, *, reliable=T
     if balance_type=='MINIMUM':
         return f"Pago mínimo informado: {money(amount)}. No comparable con la previsión mensual: son conceptos diferentes. No se calcula una diferencia."
     if balance_type=='NO_INTEREST':
-        return (f'Referencia oficial introducida manualmente: {money(amount)}. '
-                'No se calcula ni se descuenta automáticamente. Compromisos del mes es una estimación interna diferente; '
-                'no se calcula una diferencia entre estos conceptos.')
+        if not reliable or not forecast['pending_complete']:
+            return ('Referencia del banco: '+money(amount)+'. Diferencia por revisar: hay cargos o aplicaciones sin identificar.')
+        calculated=forecast['pending_identified_cents']
+        return ('Referencia oficial introducida manualmente. Banco pide: '+money(amount)+' · Valenza calcula pendiente del periodo: '+money(calculated)+
+                ' · '+difference_text(amount-calculated,money)+'. Comparación orientativa del mismo periodo; abre los movimientos para revisarla.')
     return f"Saldo informado: {money(amount)}. No comparable con la previsión mensual: confirma el concepto del banco."
 
 
@@ -95,7 +106,7 @@ def query_text(query, money):
     monthly = query.get('monthly_forecast')
     context = (f"Periodo de vencimiento: {query['period']} · {query.get('balance_label', '')}\n"
                f"Calendario Valenza al guardar: {money(monthly['current_cents'])} (no es el pago confirmado por el banco)\n") if monthly else ''
-    if monthly and monthly.get('basis')=='scheduled_due_v1':
+    if monthly and monthly.get('basis') in ('scheduled_due_v1','scheduled_cut_v1'):
         context = forecast_text(monthly,money)+'\n'
         if query.get('orientative_difference_cents') is not None:
             context += f"Diferencia orientativa guardada (banco − programado): {money(query['orientative_difference_cents'])}. No es una coincidencia bancaria exacta.\n"

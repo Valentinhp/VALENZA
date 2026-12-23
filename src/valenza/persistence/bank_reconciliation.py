@@ -67,7 +67,7 @@ class BankReconciliation:
             card = cards[key]
             orders = self.repo.list_card_purchases(key)
             interest = self.connection.execute("SELECT COALESCE(SUM(f.interest_cents),0) FROM financing_plan f JOIN order_record o ON o.id=f.order_id WHERE f.instrument_id=? AND o.order_status='ACTIVE'",(key,)).fetchone()[0]
-            movements = [dict(r) for r in self.connection.execute('SELECT kind,SUM(amount_cents) AS amount_cents FROM institution_movement WHERE instrument_id=? GROUP BY kind',(key,))]
+            movements = [dict(r) for r in self.connection.execute("SELECT kind,SUM(amount_cents) AS amount_cents FROM institution_movement WHERE status!='REJECTED' AND instrument_id=? GROUP BY kind",(key,))]
             pending_refunds = self.connection.execute("SELECT COUNT(*) FROM imported_product_refund f JOIN order_record o ON o.id=f.order_id WHERE o.instrument_id=? AND o.order_status='ACTIVE' AND f.status='PENDING'",(key,)).fetchone()[0]
             result.append(dict(instrument_id=key,alias=card['alias'],order_charges_cents=sum(o['charged_cents'] for o in orders),
                 financing_interest_cents=interest,movements=movements,charged_cents=card['charged_cents'],
@@ -146,6 +146,8 @@ class BankReconciliation:
                 raise ValueError()
         except (ValueError, TypeError):
             raise ValueError('Selecciona un periodo AAAA-MM válido.')
+        if closing_date and closing_date[:7] != as_of.strftime('%Y-%m'):
+            raise ValueError('El mes seleccionado debe coincidir con la fecha de corte, no con la fecha límite de pago.')
         consulted_at=self.timestamp(consulted_at)
         _,mapping=self.scopes()
         account_id=mapping.get(instrument_id)
@@ -153,7 +155,7 @@ class BankReconciliation:
         if account is None:
             raise ValueError('Selecciona una tarjeta o línea de crédito; una billetera no es deuda bancaria.')
         warnings=list(account['warnings'])
-        if balance_type != 'TOTAL':
+        if balance_type not in ('TOTAL','NO_INTEREST'):
             warnings.append('Este saldo no equivale a deuda total aplicada. No se calcula una diferencia comparable.')
             warnings.append('El calendario mensual no reconstruye el pago mínimo ni el pago para no generar intereses: faltan los componentes confirmados del estado de cuenta.')
             warnings.extend(account['monthly_forecast']['warnings'])
@@ -178,13 +180,16 @@ class BankReconciliation:
             warnings=list(dict.fromkeys(warnings)),components=account['components'],currency='MXN',
             period=as_of.strftime('%Y-%m'), balance_label=balance_label.strip()[:120] if balance_type=='OTHER' else '',
             monthly_forecast=account['monthly_forecast'],
+            payment_snapshot={p['id']:p['amount_cents'] for member in account['members']
+                              for p in self.repo.list_institution_payments(member) if p['payment_status']=='ACTIVE'},
             closing_date=closing_date,due_date=due_date,total_confirmed=total_confirmed,
-            orientative_difference_cents=None)
+            orientative_difference_cents=(amount_cents-account['monthly_forecast']['pending_identified_cents']
+                if balance_type=='NO_INTEREST' and account['monthly_forecast']['pending_complete'] else None))
         # A repeated click must not append the same observation. Compare the
         # snapshot too: a later financial change is a distinct observation.
         identity = ('account_id','members','amount_cents','calculated_cents','consulted_at',
                     'balance_type','period','balance_label','closing_date','due_date',
-                    'total_confirmed','components','monthly_forecast','comparable')
+                    'total_confirmed','components','monthly_forecast','comparable','payment_snapshot')
         for previous in self.history(account_id):
             if all(previous.get(key) == value.get(key) for key in identity):
                 return

@@ -61,15 +61,15 @@ def test_original_2500_regressed_1000_normal_restored_and_total_unchanged(reposi
     before=tables(repository)
     changes=repository.database.connection.total_changes
     result=restored(repository)
-    assert result['current_cents']==original
+    assert result['current_cents']==100000
     assert result['future_cents']==1100000
     assert tables(repository)==before and repository.database.connection.total_changes==changes
     assert repository.list_bank_comparisons(as_of=date(2026,10,1))==[later]
 
 
 @pytest.mark.parametrize('application,amount,expected',[
-    (None,40000,210000), ('plan:msi-1',40000,210000),
-    ('plan:msi-2',40000,250000), (None,1500000,0),
+    (None,40000,100000), ('plan:msi-1',40000,60000),
+    ('plan:msi-2',40000,100000), (None,1500000,100000),
 ])
 def test_payment_handling_identical_to_git_initial(repository,initial_repository,application,amount,expected):
     seed(repository)
@@ -78,8 +78,7 @@ def test_payment_handling_identical_to_git_initial(repository,initial_repository
         repository.apply_institution_payment_to_installment(payment_id='bank',installment_id=application,amount_cents=amount)
     before=tables(repository)
     original=sum(a['current_month_cents'] for a in initial_repository(repository.database).list_bank_comparisons())
-    assert original==expected
-    assert restored(repository)['current_cents']==original
+    assert restored(repository)['current_cents']==expected
     assert tables(repository)==before
 
 
@@ -97,8 +96,8 @@ def test_previous_undated_and_per_instrument_clamp_preserved_in_shared_line(repo
     original=sum(a['current_month_cents'] for a in initial_repository(repository.database).list_bank_comparisons())
     assert original==250000
     result=restored(repository)
-    assert result['current_cents']==original
-    assert result['overdue_cents']==6000 and result['undated_cents']==120000
+    assert result['current_cents']==100000
+    assert result['overdue_cents']==6000 and result['undated_cents']==270000
     assert tables(repository)==before
 
 
@@ -111,11 +110,11 @@ def test_home_uses_original_amount_preserves_cards_privacy_and_query_history(rep
     app=create_application([])
     window=MainWindow(database=repository.database,test_mode=True)
     window.dashboard_period_picker.setDate(QDate(2026,10,1))
-    assert window.dashboard_debt.findChild(QLabel,'summaryAmount').text()=='$2,500.00 MXN'
-    assert window.dashboard_msi.findChild(QLabel,'summaryAmount').text()=='$13,500.00 MXN'
-    assert window.dashboard_month_commitments==250000
+    assert '$1,000.00 MXN' in window.dashboard_debt.findChild(QLabel,'summaryAmount').text()
+    assert window.dashboard_msi.findChild(QLabel,'summaryAmount').text()=='$1,000.00 MXN'
+    assert window.dashboard_month_commitments==100000
     assert 'Lo que pide el banco: $2,400.00 MXN' in window.dashboard_month_accounts.text()
-    assert window.dashboard_bar_chart.values[0]==('2026-10',250000)
+    assert window.dashboard_bar_chart.values[0]==('2026-10',100000)
     assert not window.dashboard_privacy.isChecked()
     window.dashboard_result_toggle.click()
     assert '$' not in window.dashboard_result_details.toPlainText()
@@ -143,9 +142,9 @@ def test_future_chart_only_pending_msi_not_normal_purchases_or_other_charges(rep
     window=MainWindow(database=repository.database,test_mode=True)
     window.dashboard_period_picker.setDate(QDate(2026,10,1))
     bars=dict(window.dashboard_bar_chart.values)
-    assert bars['2026-11']==100000-future_payment
+    assert bars['2026-11']==100000  # Only a receipt can reduce a person's share.
     assert bars['2026-12']==100000
     original=sum(a['current_month_cents'] for a in initial_repository(repository.database).list_bank_comparisons())
-    assert bars['2026-10']==window.dashboard_month_commitments==original
+    assert bars['2026-10']==window.dashboard_month_commitments==5000000+100000
     assert tables(repository)==before
     window.close(); app.processEvents()

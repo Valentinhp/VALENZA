@@ -116,7 +116,7 @@ def test_cards_all_sections_and_validation_keep_finances_unchanged(synthetic):
         account = window.bank_history.item(0, 5)
         assert account.text() == 'Tarjeta principal'
         assert account.data(Qt.ItemDataRole.UserRole) == 'card1'
-        assert 'card1' in account.toolTip()
+        assert account.toolTip() and 'Tarjeta principal' in account.toolTip()
         window.cards_scroll.ensureWidgetVisible(window.bank_scope_save); settle(app)
         point = window.bank_scope_save.mapTo(window.cards_scroll.viewport(), window.bank_scope_save.rect().center())
         assert window.cards_scroll.viewport().rect().contains(point)

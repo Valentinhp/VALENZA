@@ -229,7 +229,7 @@ def test_global_receipt_preview_cancel_failure_success_and_bank_independence(win
     assert panel.amount.text() == '100.00' and panel.reference.text() == 'Referencia sintética'
     assert snapshot(db) == before and not panel.feedback.text()
     preview = ReceiptPreview(panel, accounts, 10000)
-    preview.table.item(0, 3).setText('99.00')
+    preview.table.item(0, 3).setText('101.00')
     preview.commit()
     assert preview.error.text() and not panel.feedback.text() and snapshot(db) == before
     preview.table.item(0, 3).setText('100.00')

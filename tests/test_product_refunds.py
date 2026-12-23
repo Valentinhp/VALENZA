@@ -46,9 +46,139 @@ def summaries(repo):
     return {item['instrument_id']: item for item in repo.list_card_summaries()}
 
 
+def test_edit_refund_undo_credit_recredit_and_delete_restore_balances(repository):
+    args = purchase_args()
+    repository.create_order(**args)
+    identity = repository.list_product_refunds('order')[0]['id']
+    proposal = dict(args['product_refunds'][0], status='PENDING', accredited_at=None)
+    repository.update_product_refund(identity, proposal)
+    assert repository.list_product_refunds('order')[0]['id'] == identity
+    assert summaries(repository)['card']['remaining_cents'] == 54258
+    assert repository.family_statement('mama')['assigned_cents'] == 20779
+    repository.confirm_product_refund(identity, '2026-10-11')
+    repository.confirm_product_refund(identity, '2026-10-11')
+    assert summaries(repository)['card']['remaining_cents'] == 35601
+    proposal.update(status='ACCREDITED', accredited_at='2026-10-12', destination_id='wallet',
+                    amount_cents=18000, final_allocations={'owner': 0, 'mama': 2779})
+    repository.update_product_refund(identity, proposal)
+    assert summaries(repository)['card']['remaining_cents'] == 54258
+    assert summaries(repository)['wallet']['wallet_balance_cents'] == 18000
+    assert repository.family_statement('mama')['assigned_cents'] == 2779
+    repository.delete_product_refund(identity)
+    assert repository.list_product_refunds('order') == []
+    assert summaries(repository)['wallet']['wallet_balance_cents'] == 0
+    assert repository.family_statement('mama')['assigned_cents'] == 20779
+    assert repository.get_order('order')['order_status'] == 'ACTIVE'
+
+
+def test_invalid_refund_edit_rolls_back_original_credit(repository):
+    args = purchase_args()
+    repository.create_order(**args)
+    identity = repository.list_product_refunds('order')[0]['id']
+    proposal = dict(args['product_refunds'][0], amount_cents=999999)
+    with pytest.raises(ValueError):
+        repository.update_product_refund(identity, proposal)
+    assert repository.list_product_refunds('order')[0]['amount_cents'] == 18657
+    assert summaries(repository)['card']['remaining_cents'] == 35601
+
+
+def test_delete_refund_cancels_linked_repurchase_and_can_register_again(repository):
+    args = purchase_args(destination='wallet')
+    repository.create_order(**args)
+    identity = repository.list_product_refunds('order')[0]['id']
+    child = repository.register_refund_repurchase(identity, repurchase_proposal())
+    repository.delete_product_refund(identity)
+    assert repository.get_order('order')['order_status'] == 'ACTIVE'
+    assert repository.get_order(child)['order_status'] == 'CANCELLED'
+    assert summaries(repository)['wallet']['wallet_balance_cents'] == 0
+    assert repository.family_statement('mama')['assigned_cents'] == 20779
+    repository.register_product_refund('order', dict(args['product_refunds'][0], status='PENDING', accredited_at=None))
+    assert len(repository.list_product_refunds('order')) == 1
+
+
+def test_delete_refund_with_receipts_does_not_lose_credit(repository):
+    repository.create_order(**purchase_args())
+    identity = repository.list_product_refunds('order')[0]['id']
+    repository.record_receipt(payment_id='test-edit-block', receivable_id='order:order:mama', amount_cents=100, received_at='2026-10-10')
+    with pytest.raises(ValueError, match='abonos'):
+        repository.delete_product_refund(identity)
+    assert summaries(repository)['card']['remaining_cents'] == 35601
+    assert len(repository.list_product_refunds('order')) == 1
+
+
+@pytest.mark.parametrize('status', ['PENDING', 'ACCREDITED'])
+def test_msi_refund_uses_single_event_without_rewriting_original_plan(repository, status):
+    args = purchase_args(status=status)
+    args.update(purchase_mode='MSI', financing_specs=('2026-11-05', '2026-12-05', '2027-01-05'))
+    repository.create_order(**args)
+    saved = repository.get_order('order')
+    original_schedule = [(i['due_date'], i['principal_cents']) for i in saved['installments']]
+    assert sum(amount for _, amount in original_schedule) == 54258
+    refund = saved['product_refunds'][0]
+    before = summaries(repository)['card']['remaining_cents']
+    if status == 'PENDING':
+        assert before == 54258
+        assert repository.family_statement('mama')['assigned_cents'] == 20779
+    else:
+        assert before == 35601
+    repository.confirm_product_refund(refund['id'], '2026-10-10')
+    repository.confirm_product_refund(refund['id'], '2026-10-10')
+    after = repository.get_order('order')
+    assert after['charged_cents'] == 54258
+    assert len(after['product_refunds']) == 1
+    assert summaries(repository)['card']['remaining_cents'] == 35601
+    assert repository.family_statement('mama')['assigned_cents'] == 2122
+    assert [(i['due_date'], i['principal_cents']) for i in after['installments']] == original_schedule
+    assert repository.database.connection.execute("SELECT COUNT(*) FROM institution_movement WHERE kind='REFUND'").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize('manual', [False, True])
+@pytest.mark.parametrize('status', ['PENDING', 'ACCREDITED'])
+def test_return_registered_after_order_saved(repository, manual, status):
+    args = purchase_args(status=status, destination='wallet')
+    proposal = dict(args.pop('product_refunds')[0])
+    if manual:
+        args.pop('import_evidence')
+        proposal.update(product_index=0, amount_cents=18657,
+                        final_allocations={'owner': 20851, 'mama': 20779})
+    repository.create_order(**args)
+    before = repository.get_order('order')
+    repository.register_product_refund('order', proposal)
+    after = repository.get_order('order')
+    assert after['import_evidence'] == before['import_evidence']
+    assert after['charged_cents'] == before['charged_cents']
+    assert len(after['product_refunds']) == 1
+    assert after['product_refunds'][0]['status'] == status
+    with pytest.raises(ValueError, match='ya tiene'):
+        repository.register_product_refund('order', proposal)
+    if status == 'ACCREDITED' and not manual:
+        repository.register_refund_repurchase(after['product_refunds'][0]['id'], repurchase_proposal())
+        assert repository.get_order('order')['product_refunds'][0]['repurchase']
+
+
 def repurchase_proposal(apply=True, split=None):
     return dict(amount_cents=12999, ordered_at='2026-10-11', instrument_id='wallet',
                 apply_surplus=apply, final_allocations=split or {'owner': 0, 'mama': 15121 if apply else 20779})
+
+
+def test_existing_order_return_dialog_saves(repository, monkeypatch):
+    from valenza.gui.app import create_application
+    from valenza.gui.pdf_import import ExistingOrderRefundDialog
+    from PySide6.QtWidgets import QMessageBox
+    app = create_application([])
+    args = purchase_args()
+    args.pop('product_refunds')
+    repository.create_order(**args)
+    dialog = ExistingOrderRefundDialog(repository, repository.get_order('order'))
+    errors = []
+    monkeypatch.setattr(QMessageBox, 'warning', lambda *args: errors.append(args[-1]))
+    dialog.editor.destination.setCurrentIndex(dialog.editor.destination.findData('wallet'))
+    dialog.save()
+    assert not errors
+    assert dialog.result() == dialog.DialogCode.Accepted
+    assert len(repository.list_product_refunds('order')) == 1
+    dialog.close()
+    app.processEvents()
 
 
 @pytest.mark.parametrize('status,repurchase', [('PENDING', False), ('ACCREDITED', False), ('ACCREDITED', True)])
@@ -350,11 +480,88 @@ def test_accreditation_blocks_conflicting_existing_collections_without_partial_w
     assert participations(repository)['mama']['remaining_cents'] == 19779
 
 
-def test_order_with_refund_cannot_be_cancelled_leaving_orphan_credit(repository):
+@pytest.mark.parametrize('status', ['PENDING', 'ACCREDITED'])
+@pytest.mark.parametrize('destination', ['card', 'wallet'])
+@pytest.mark.parametrize('msi', [False, True])
+def test_order_with_refund_can_be_cancelled_without_orphan_credit(repository, status, destination, msi):
+    args = purchase_args(status=status, destination=destination)
+    if msi:
+        args.update(purchase_mode='MSI', financing_specs=('2026-11-05', '2026-12-05', '2027-01-05'))
+    repository.create_order(**args)
+    refund = repository.list_product_refunds('order')[0]
+    repository.cancel_order('order', reason='Cancelación ficticia')
+    assert repository.get_order('order')['order_status'] == 'CANCELLED'
+    assert len(repository.list_product_refunds('order')) == 1
+    assert summaries(repository)['card']['remaining_cents'] == 0
+    assert summaries(repository)['card']['credit_cents'] == 0
+    assert summaries(repository)['wallet']['wallet_balance_cents'] == 0
+    assert not repository.list_installments('card')
+    assert not repository.list_collection_items()
+    with pytest.raises(ValueError):
+        repository.confirm_product_refund(refund['id'], '2026-10-10')
+
+
+@pytest.mark.parametrize('cancel_child', [False, True])
+def test_cancelling_refund_group_includes_repurchase_and_preserves_history(repository, cancel_child):
+    repository.create_order(**purchase_args(destination='wallet'))
+    refund = repository.list_product_refunds('order')[0]
+    child = repository.register_refund_repurchase(refund['id'], repurchase_proposal())
+    repository.cancel_order(child if cancel_child else 'order', reason='Anular grupo')
+    assert repository.get_order('order')['order_status'] == 'CANCELLED'
+    assert repository.get_order(child)['order_status'] == 'CANCELLED'
+    assert summaries(repository)['wallet']['wallet_balance_cents'] == 0
+    assert summaries(repository)['card']['remaining_cents'] == 0
+    assert repository.list_product_refunds('order')[0]['repurchase']['order_id'] == child
+
+
+def test_permanent_delete_from_repurchase_removes_the_entire_refund_group(repository):
+    repository.create_order(**purchase_args(destination='wallet'))
+    refund = repository.list_product_refunds('order')[0]
+    child = repository.register_refund_repurchase(refund['id'], repurchase_proposal())
+    movement_id = refund['movement_id']
+
+    repository.delete_order(child)
+
+    assert repository.get_order('order') is None
+    assert repository.get_order(child) is None
+    assert repository.database.connection.execute(
+        "SELECT COUNT(*) FROM imported_product_refund WHERE id=?", (refund['id'],)
+    ).fetchone()[0] == 0
+    assert repository.database.connection.execute(
+        "SELECT COUNT(*) FROM institution_movement WHERE id=?", (movement_id,)
+    ).fetchone()[0] == 0
+    assert repository.database.connection.execute(
+        "SELECT COUNT(*) FROM product_refund_repurchase"
+    ).fetchone()[0] == 0
+    assert summaries(repository)['wallet']['wallet_balance_cents'] == 0
+    assert not repository.database.connection.execute(
+        "PRAGMA foreign_key_check"
+    ).fetchall()
+
+
+def test_cancellation_with_receipts_rolls_back_refunds_and_order_status(repository):
+    repository.create_order(**purchase_args(destination='wallet'))
+    repository.record_receipt(payment_id='received', receivable_id='order:order:mama',
+                              amount_cents=100, received_at='2026-10-10')
+    with pytest.raises(ValueError, match='abonos'):
+        repository.cancel_order('order', reason='Intento bloqueado')
+    assert repository.get_order('order')['order_status'] == 'ACTIVE'
+    assert summaries(repository)['wallet']['wallet_balance_cents'] == 18657
+
+
+def test_cancelled_refund_can_be_reimported_once_as_a_new_active_order(repository):
     repository.create_order(**purchase_args())
-    with pytest.raises(ValueError, match='devoluciones'):
-        repository.cancel_order('order', reason='Cancelación ficticia')
+    old_refund = repository.list_product_refunds('order')[0]
+    repository.cancel_order('order', reason='Corregir importación')
+    args = purchase_args()
+    args.update(order_id='corrected', allow_duplicate=True)
+    repository.create_order(**args)
     assert summaries(repository)['card']['remaining_cents'] == 35601
+    assert len(repository.list_product_refunds('order')) == 1
+    assert repository.list_product_refunds('corrected')[0]['id'] != old_refund['id']
+    assert repository.database.connection.execute(
+        "SELECT COUNT(*) FROM audit_event WHERE entity_id=? AND action='PRODUCT_REFUND_CANCELLED_WITH_ORDER'",
+        (old_refund['id'],)).fetchone()[0] == 1
 
 
 def test_migration_preserves_version_twelve_data_and_rolls_back_synthetic():
@@ -576,7 +783,8 @@ def test_discount_details_and_dashboard_render_compactly(repository, tmp_path):
     application.processEvents()
     window.dashboard_privacy.click()
     assert '$60.29 MXN' in window.dashboard_discount.findChild(QLabel, 'summaryAmount').text()
-    assert '$542.58 MXN' in window.dashboard_debt.findChild(QLabel, 'summaryAmount').text()
+    assert 'Por revisar' in window.dashboard_debt.findChild(QLabel, 'summaryAmount').text()
+    assert window.dashboard_bank_payments.data['total_cents']==54258
     assert '$505.07 MXN' in window.dashboard_receivables.findChild(QLabel, 'summaryAmount').text()
     window.grab().save(str(tmp_path / 'discount-home.png'))
     window._show_page(2)

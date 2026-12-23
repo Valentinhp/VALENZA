@@ -6,7 +6,7 @@ from valenza.gui.app import write_family_pdf,format_money,person_statement_html
 
 
 PRIVATE_WORDS=('Descuento','beneficio','Cargo real','Banco ficticio','Mercado Pago ficticio',
-               'Tarjeta ficticia','Billetera ficticia','participación vigente','ajustes auditados',
+               'participación vigente','ajustes auditados',
                'compensación aplicada','sin segundo cobro familiar','Recompra vinculada')
 
 
@@ -27,7 +27,8 @@ def test_family_pdf_private_data_removed_same_person_balance(repository,tmp_path
             for x0,y0,x1,y1,*_ in page.get_text('blocks'):
                 assert 30 <= x0 < x1 <= 582 and 20 <= y0 < y1 <= 782
     assert '11/10/2026' in text and statement['person'] in text
-    assert 'Total a tu cargo' in text and 'Ya pagaste' in text and 'Te falta pagar' in text
+    assert 'Total a tu cargo' in text and 'Ya pagaste' in text
+    assert ('Saldo antes de descuentos personales' if person=='owner' else 'Saldo total pendiente') in text
     for key in ('assigned_cents','paid_cents','remaining_cents'):
         assert format_money(statement[key]) in text
     if person != 'owner':

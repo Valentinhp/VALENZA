@@ -1,4 +1,5 @@
 import json
+from PySide6.QtCore import QDate
 import pytest
 from PySide6.QtWidgets import QMessageBox,QFileDialog
 from test_subscriptions import repository,subscription
@@ -20,6 +21,7 @@ def test_deletes_charges_receipts_history_and_counts_with_verified_backup(reposi
     repository.record_institution_payment(payment_id='bank-global',instrument_id='card',paid_at='2026-01-31',amount_cents=12500)
     repository.record_receipt(payment_id='exclusive',receivable_id=f'order:{orders[0]}:mama',amount_cents=500,received_at='2026-01-31')
     create_application([]);cash=CashReviewDialog(repository)
+    cash.period.setDate(QDate(2026,1,1))
     cash.apply_selection(cash.rows);cash.save_review();cash.dirty=False;cash.close()
     before=snapshot(repository)
     remove(repository,tmp_path)
@@ -51,7 +53,7 @@ def test_shared_receipt_blocks_atomic_deletion(repository,tmp_path):
         allocations=({'user_id':'owner','amount_cents':0},{'user_id':'mama','amount_cents':1000}))
     balances={a['receivable_id']:a['remaining_cents'] for a in repository.person_receipt_accounts('mama')}
     repository.record_global_receipt(payment_id='shared',user_id='mama',amount_cents=1000,received_at='2026-01-31',
-        applications={f'order:{order}:mama':500,'order:other-order:mama':500},expected_balances=balances)
+        applications={f'order:{order}:mama':500,'order:other-order:mama':500},expected_balances=balances,include_undated=True)
     before=snapshot(repository)
     with pytest.raises(ValueError,match='otros pedidos'):remove(repository,tmp_path)
     assert snapshot(repository)==before and not (tmp_path/'before-delete.db').exists()
@@ -118,6 +120,7 @@ def test_unrelated_subscription_and_its_count_are_preserved(repository,tmp_path)
     subscription(repository,subscription_id='other-sub',name='Other synthetic service')
     other=repository.record_subscription_charge('other-sub',cycle_date='2026-01-31',charged_at='2026-01-31')
     create_application([]);cash=CashReviewDialog(repository)
+    cash.period.setDate(QDate(2026,1,1))
     cash.apply_selection(cash.rows);cash.save_review();cash.dirty=False;cash.close()
     remove(repository,tmp_path)
     assert [s['id'] for s in repository.list_subscriptions()]==['other-sub']

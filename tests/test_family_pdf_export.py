@@ -30,7 +30,8 @@ def test_inicio_button_exports_current_generator_exact_private_reports(tmp_path)
                 assert all(term.casefold() not in text.casefold() for term in
                            ('Wallet','Descuento','Banco','Compensación','Recompra','Cambio por devolución'))
             else:
-                assert 'Descuentos personales' in text and 'Resultado personal previsto' in text
+                assert 'Descuentos del periodo' in text
+                assert 'Resultado personal previsto' not in text
             for page in doc:
                 for x0,y0,x1,y1,*_ in page.get_text('blocks'):
                     assert 30<=x0<x1<=582 and 20<=y0<y1<=782

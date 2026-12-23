@@ -66,10 +66,10 @@ def test_representative_home_polish(synthetic, size, tmp_path):
     window.show()
     app.processEvents()
     amount = lambda widget: widget.findChild(QLabel, 'summaryAmount').text()
-    assert amount(window.dashboard_debt) == '$704.66 MXN'  # Original residual includes the normal purchase.
-    assert amount(window.dashboard_personal) == format_money(before['personal_pending_cents'])
-    assert amount(window.dashboard_receivables) == format_money(before['receivables_cents'])
-    assert amount(window.dashboard_msi) == format_money(before['institutional_balance_cents'])
+    assert '$474.66 MXN' in amount(window.dashboard_debt)  # Ordinary purchase has no calendar; not added to this month.
+    assert amount(window.dashboard_personal) == '••••'  # Private until explicitly revealed.
+    assert amount(window.dashboard_receivables) == format_money(31644)  # Ana, one of three installments.
+    assert amount(window.dashboard_msi) == format_money(47466)
     assert window.dashboard_bar_chart.values[0][1] == window.dashboard_month_commitments
     amounts = [card.findChild(QLabel, 'summaryAmount').text() for card in window.dashboard_calendar_cards]
     assert amounts == ['$474.66 MXN'] * 3

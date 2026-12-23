@@ -1,3 +1,4 @@
+from datetime import date
 from pathlib import Path
 import secrets
 import sqlite3
@@ -322,6 +323,123 @@ def test_order_cancellation_blocks_applied_family_receipts():
     with pytest.raises(ValueError, match="abonos personales o familiares"):
         repository.cancel_order("blocked", reason="No procede")
     assert repository.get_order("blocked")["order_status"] == "ACTIVE"
+
+
+def test_delete_order_removes_msi_and_shared_payments_without_leaving_its_history():
+    repository = _card_order_repository()
+    for order_id in ("delete-me", "keep-me"):
+        repository.create_order(
+            order_id=order_id, ordered_at="2026-10-10", merchant=order_id,
+            instrument_id="card", original_cents=10000, discount_cents=0,
+            charged_cents=10000,
+            allocations=(
+                {"user_id": "owner", "amount_cents": 0},
+                {"user_id": "ana", "amount_cents": 10000},
+            ),
+            purchase_mode="MSI",
+            financing_specs=("2027-01-10", "2027-02-10"),
+        )
+
+    repository.record_receipt(
+        payment_id="shared-receipt", receivable_id="order:delete-me:ana",
+        amount_cents=1000, received_at="2026-10-11",
+    )
+    repository.database.connection.execute(
+        "UPDATE user_payment SET amount_cents=2000 WHERE id='shared-receipt'"
+    )
+    repository.database.connection.execute(
+        "INSERT INTO receipt_application(payment_id, receivable_id, amount_cents) "
+        "VALUES ('shared-receipt', 'order:keep-me:ana', 1000)"
+    )
+    repository.record_institution_payment(
+        payment_id="shared-bank-payment", instrument_id="card",
+        paid_at="2026-12-01", amount_cents=5000,
+    )
+    installments = repository.list_installments("card")
+    target_installment = next(i for i in installments if i["order_id"] == "delete-me")
+    other_installment = next(i for i in installments if i["order_id"] == "keep-me")
+    for installment in (target_installment, other_installment):
+        repository.apply_institution_payment_to_installment(
+            payment_id="shared-bank-payment", installment_id=installment["id"],
+            amount_cents=2500,
+        )
+
+    repository.delete_order("delete-me")
+
+    assert repository.get_order("delete-me") is None
+    assert repository.get_order("keep-me") is not None
+    assert repository.database.connection.execute(
+        "SELECT COUNT(*) FROM financing_plan WHERE order_id='delete-me'"
+    ).fetchone()[0] == 0
+    assert repository.database.connection.execute(
+        "SELECT COUNT(*) FROM user_payment WHERE id='shared-receipt'"
+    ).fetchone()[0] == 0
+    assert repository.database.connection.execute(
+        "SELECT COUNT(*) FROM institution_payment WHERE id='shared-bank-payment'"
+    ).fetchone()[0] == 0
+    assert repository.database.connection.execute(
+        "SELECT COUNT(*) FROM receipt_application"
+    ).fetchone()[0] == 0
+    remaining_installments = repository.list_installments("card")
+    assert len(remaining_installments) == 2
+    assert all(
+        item["order_id"] == "keep-me"
+        and item["status"] == "SCHEDULED"
+        and item["applied_cents"] == 0
+        for item in remaining_installments
+    )
+    assert repository.database.connection.execute(
+        "SELECT COUNT(*) FROM audit_event WHERE entity_id IN "
+        "('delete-me', 'plan:delete-me', 'shared-receipt', 'shared-bank-payment')"
+    ).fetchone()[0] == 0
+    assert not repository.database.connection.execute(
+        "PRAGMA foreign_key_check"
+    ).fetchall()
+
+
+def test_delete_order_removes_bank_payment_linked_to_regular_purchase():
+    repository = _card_order_repository()
+    repository.save_instrument_calendar(
+        calendar_id="calendar", instrument_id="card", effective_from="2026-01-01",
+        closing_day=15, due_day=25,
+    )
+    for order_id in ("cash-delete", "cash-keep"):
+        repository.create_order(
+            order_id=order_id, ordered_at="2026-10-10", merchant=order_id,
+            instrument_id="card", original_cents=10000, discount_cents=0,
+            charged_cents=10000,
+            allocations=(
+                {"user_id": "owner", "amount_cents": 0},
+                {"user_id": "ana", "amount_cents": 10000},
+            ),
+        )
+    repository.record_institution_payment(
+        payment_id="shared-normal-payment", instrument_id="card",
+        paid_at="2026-10-12", amount_cents=5000,
+    )
+    from valenza.persistence.bank_allocations import apply
+
+    apply(
+        repository, payment_id="shared-normal-payment",
+        charge_key="NORMAL:cash-delete", amount_cents=2500,
+        expected_remaining=10000, as_of=date(2026, 10, 12),
+    )
+    apply(
+        repository, payment_id="shared-normal-payment",
+        charge_key="NORMAL:cash-keep", amount_cents=2500,
+        expected_remaining=10000, as_of=date(2026, 10, 12),
+    )
+
+    repository.delete_order("cash-delete")
+
+    assert repository.get_order("cash-delete") is None
+    assert repository.get_order("cash-keep") is not None
+    assert repository.database.connection.execute(
+        "SELECT COUNT(*) FROM institution_payment WHERE id='shared-normal-payment'"
+    ).fetchone()[0] == 0
+    assert repository.database.connection.execute(
+        "SELECT COUNT(*) FROM audit_event WHERE entity_id='shared-normal-payment'"
+    ).fetchone()[0] == 0
 
 
 def test_installment_payment_application_is_partial_and_never_auto_assigned():

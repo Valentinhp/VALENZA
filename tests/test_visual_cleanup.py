@@ -27,7 +27,7 @@ def test_visual_cleanup_preserves_money_history_and_keyboard_access(repository):
     output = Path('artifacts/visual-cleanup')
     output.mkdir(parents=True, exist_ok=True)
     try:
-        assert window.dashboard_debt.findChild(QLabel, 'summaryAmount').text() == '$2,500.00 MXN'
+        assert '$1,000.00 MXN' in window.dashboard_debt.findChild(QLabel, 'summaryAmount').text()
         assert window.dashboard_msi.findChild(QLabel, 'summaryAmount').text() == '$13,500.00 MXN'
         assert 'original' not in window.dashboard_period_note.text()
         assert not window.dashboard_privacy.isChecked()

@@ -57,7 +57,7 @@ def document_money(value: str, *, adjustment: bool = False) -> int:
 
 
 _LABELS = {
-    'discount': r'descuentos?',
+    'discount': r'descuentos?(?: aplicados?| totales?)?|cup[oó]n(?: de descuento)?|bonificaci[oó]n|ahorro(?: total)?',
     'refund': r'devoluci[oó]n(?: parcial)?|reembolso(?: parcial)?',
     'charged': r'cargo bancario(?: original)?|cargo original|importe cobrado',
     'paid': r'total pagado(?: neto)?|neto pagado',
@@ -96,6 +96,11 @@ def _summary_values(lines: list[str], draft: dict) -> dict:
             continue
         draft['source_amounts'][key] = entries
         values = {entry['cents'] for entry in entries}
+        if (key == 'discount' and len(entries) == 2 and None not in values
+                and {re.match(r'descuentos?', e['label'], re.I)[0].casefold() for e in entries} == {'descuento', 'descuentos'}):
+            # Wallet itemizes two separate reductions on distinct summary rows.
+            result[key] = sum(e['cents'] for e in entries)
+            continue
         if None in values or len(values) != 1:
             result[key] = None
             draft['review_fields'].append(key)
@@ -114,6 +119,17 @@ def _interpret_totals(draft: dict, amounts: dict) -> None:
         type(p['quantity']) is int and p['quantity'] > 0 and type(p['unit']) is int
         for p in draft['products'])
     gross = sum(p['quantity'] * p['unit'] for p in draft['products']) if complete else None
+    # A missing discount label must not silently turn a lower explicit charge
+    # into an undiscounted purchase. Infer only from one consistent identity.
+    if 'discount' not in amounts and gross is not None:
+        charge = amounts.get('charged')
+        if charge is None and 'charged' not in amounts:
+            net_values = {amounts[k] for k in ('paid', 'total') if k in amounts}
+            if len(net_values) == 1 and None not in net_values and draft['refund'] is not None:
+                charge = next(iter(net_values)) + draft['refund']
+        if charge is not None and 0 <= charge < gross:
+            draft['discount'] = gross - charge
+            draft['provenance']['discount'] = 'calculado: productos − cargo (neto + devolución cuando no hay cargo explícito)'
     if 'charged' in amounts:
         draft['charged'] = amounts['charged']
         draft['provenance']['charged'] = 'explícito'
@@ -339,45 +355,72 @@ def parse_receipt(text: str, *, review: bool = False) -> dict:
     return draft
 
 
-def read_receipt(path: Path) -> dict:
-    text = read_pdf_text(path)
-    native_text = bool(text.strip())
-    # OpenPDF dibuja centavos como un span menor junto a los pesos.
-    # Solo insertar el punto cuando la tipografía y la posición lo acreditan.
-    if text.strip():
-        import pymupdf
-        reconstructed = []
-        with pymupdf.open(path) as document:
-            for page in document:
-                for block in page.get_text('dict')['blocks']:
-                    for line in block.get('lines', []):
-                        spans = line['spans']
-                        parts = []
-                        for index, span in enumerate(spans):
-                            previous = spans[index - 1] if index else None
-                            if (previous and re.fullmatch(r'(?:-\s*)?\$\s*-?\d[\d, ]*', ''.join(parts).strip())
-                                and re.fullmatch(r'\d{2}', span['text'].strip())
-                                and span['size'] < previous['size'] * .85
-                                and abs(span['bbox'][0] - previous['bbox'][2]) < 2
-                                and span['bbox'][3] < previous['bbox'][3]):
-                                parts.append('.' + span['text'].strip())
-                            else:
-                                parts.append(span['text'])
-                        reconstructed.append(''.join(parts))
-        text = '\n'.join(reconstructed)
-    if not text.strip():
-        if not shutil.which('tesseract'):
-            raise ValueError('El PDF no tiene texto utilizable. Se necesita OCR local (Tesseract).')
-        import pymupdf
-        with tempfile.TemporaryDirectory() as directory, pymupdf.open(path) as document:
-            texts = []
-            for index, page in enumerate(document):
+def _receipt_page_text(page):
+    """Read visual rows, including money split across independent PDF blocks."""
+    spans = [dict(s) for b in page.get_text('dict')['blocks'] for line in b.get('lines', [])
+             for s in line['spans'] if s['text'].strip()]
+    used = set()
+    pieces = []
+    # Process currency first so a cents block emitted earlier is consumed too.
+    ordered = sorted(enumerate(spans), key=lambda item: not item[1]['text'].strip().startswith('$'))
+    for i, span in ordered:
+        if i in used:
+            continue
+        text = span['text']
+        box = list(span['bbox'])
+        if re.fullmatch(r'(?:-\s*)?\$\s*-?\d[\d, ]*', text.strip()):
+            cents = [(j, s) for j, s in enumerate(spans) if j != i and j not in used
+                     and re.fullmatch(r'\d{2}', s['text'].strip())
+                     and s['size'] < span['size'] * .85
+                     and -1 <= s['bbox'][0] - box[2] <= 3
+                     and box[1] - span['size'] * .5 <= s['bbox'][1] <= box[3]
+                     and s['bbox'][3] < box[3]]
+            if len(cents) == 1:
+                j, small = cents[0]
+                text = text.rstrip() + '.' + small['text'].strip()
+                box[2] = small['bbox'][2]
+                used.add(j)
+        pieces.append((box, text))
+    rows = []
+    for box, text in sorted(pieces, key=lambda p: ((p[0][1] + p[0][3]) / 2, p[0][0])):
+        center = (box[1] + box[3]) / 2
+        height = box[3] - box[1]
+        if rows and abs(center - rows[-1]['center']) < .5 * min(height, rows[-1]['height']):
+            rows[-1]['parts'].append((box[0], text))
+        else:
+            rows.append(dict(center=center, height=height, parts=[(box[0], text)]))
+    return '\n'.join(' '.join(text.strip() for _, text in sorted(row['parts'])) for row in rows)
+
+
+def read_receipt(path: Path, progress=None) -> dict:
+    """Keep page order and refuse a partial import when a scan is unreadable."""
+    native_text = bool(read_pdf_text(path).strip())
+    import pymupdf
+    texts = []
+    scanned = False
+    with tempfile.TemporaryDirectory() as directory, pymupdf.open(path) as document:
+        for index, page in enumerate(document, 1):
+            if progress:
+                progress(index, len(document))
+            text = _receipt_page_text(page) if native_text else ''
+            if not text.strip():
+                if native_text and not page.get_images() and not page.get_drawings():
+                    continue  # Blank separator page.
+                scanned = True
+                if not shutil.which('tesseract'):
+                    raise ValueError(f'La página {index} no tiene texto legible. Se necesita OCR local (Tesseract). '
+                                     'También puedes registrar el pedido en Nuevo gasto.')
                 image = Path(directory) / f'{index}.png'
                 page.get_pixmap(dpi=300).save(image)
-                texts.append(run_tesseract(image))
-            text = '\n'.join(texts)
-    draft = parse_receipt(text, review=True)
-    draft['extraction'] = 'texto nativo' if native_text else 'ocr'
+                try:
+                    text = run_tesseract(image)
+                except RuntimeError as exc:
+                    raise ValueError(f'No se pudo leer la página {index}. {exc}') from exc
+                if not text.strip():
+                    raise ValueError(f'No se pudo leer la página {index}. Revisa el archivo o usa Nuevo gasto.')
+            texts.append(text)
+    draft = parse_receipt('\n'.join(texts), review=True)
+    draft['extraction'] = ('texto nativo y ocr' if native_text else 'ocr') if scanned else 'texto nativo'
     draft['fingerprint'] = fingerprint_file(path)
     return draft
 
@@ -409,7 +452,29 @@ def validate(draft: dict) -> int:
         if type(draft[key]) is not int or draft[key] < 0:
             raise ValueError('Completa todos los importes sin valores negativos.')
     if gross - draft['discount'] != draft['charged'] or draft['charged'] - draft['refund'] != draft['paid']:
-        raise ValueError('No cuadra: productos − descuento = cargo bancario; cargo − devolución = total pagado.')
+        def mxn(value):
+            pesos, cents = divmod(abs(value), 100)
+            return ('−' if value < 0 else '') + f'${pesos:,}.{cents:02d} MXN'
+
+        expected_charge = gross - draft['discount']
+        expected_net = draft['charged'] - draft['refund']
+        lines = ['No cuadra con los importes actuales de esta compra.', '',
+                 f"Productos: {mxn(gross)}",
+                 f"Descuento: {mxn(draft['discount'])}",
+                 f"Cargo capturado (después del descuento, antes de devolución): {mxn(draft['charged'])}",
+                 f"Devolución del PDF: {mxn(draft['refund'])}",
+                 f"Total pagado neto capturado: {mxn(draft['paid'])}"]
+        if expected_charge != draft['charged']:
+            lines.extend(['', 'Revisa el cargo original o el descuento:',
+                          f"Productos {mxn(gross)} − descuento {mxn(draft['discount'])} = {mxn(expected_charge)}.",
+                          f"Capturaste {mxn(draft['charged'])}. Diferencia: {mxn(abs(draft['charged'] - expected_charge))}."])
+        if expected_net != draft['paid']:
+            lines.extend(['', 'Revisa el total pagado neto o la devolución:',
+                          f"Cargo original {mxn(draft['charged'])} − devolución {mxn(draft['refund'])} = {mxn(expected_net)}.",
+                          f"Capturaste {mxn(draft['paid'])}. Diferencia: {mxn(abs(draft['paid'] - expected_net))}."])
+        lines.extend(['', 'Corrige el campo que no coincida con tu comprobante y vuelve a guardar.',
+                      'El neto del PDF describe el comprobante; una devolución pendiente aún no reduce la deuda de la tarjeta.'])
+        raise ValueError('\n'.join(lines))
     if draft.get('review_fields') and not draft.get('review_confirmed'):
         raise ValueError('Revisa los campos no reconocidos o ambiguos y confirma su corrección antes de guardar.')
     return gross

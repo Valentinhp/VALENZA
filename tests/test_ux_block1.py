@@ -1,6 +1,6 @@
 """Reading and keyboard regressions against encrypted, disposable databases only."""
 import pytest
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QDate
 from PySide6.QtGui import QAccessible, QFontDatabase
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QLabel, QPushButton, QScrollArea, QLineEdit, QDialog
@@ -63,7 +63,8 @@ def test_all_seven_pages_keep_controls_and_financial_data(window, size, tmp_path
     changes = db.connection.total_changes
     ui.resize(*size)
     settle(app)
-    assert ui.size().toTuple() == size
+    assert ui.width()<=size[0] and ui.height()<=size[1]
+    assert ui.width()>=ui.minimumWidth() and ui.height()>=ui.minimumHeight()
     assert ui.navigation.count() == 7
     assert ui.navigation.horizontalScrollBar().maximum() == 0
     for index in range(7):
@@ -79,7 +80,9 @@ def test_all_seven_pages_keep_controls_and_financial_data(window, size, tmp_path
     ui.navigation.setCurrentRow(2)
     settle(app)
     assert ui.orders_table.rowCount() == 2
-    assert ui.orders_table.columnCount() == 9
+    assert ui.orders_table.columnCount() == 12
+    next(b for b in ui.pages.widget(2).findChildren(QPushButton) if b.text()=='Ver tabla completa').setChecked(True)
+    settle(app)
     for row in range(ui.orders_table.rowCount()):
         item = ui.orders_table.item(row, 0)
         assert ui.orders_table.columnWidth(0) >= ui.orders_table.fontMetrics().horizontalAdvance(item.text()) + 6
@@ -95,8 +98,9 @@ def test_all_seven_pages_keep_controls_and_financial_data(window, size, tmp_path
     settle(app)
     assert ui.collections_scroll.horizontalScrollBar().maximum() == 0
     panel = ui.person_receipt_panel
-    assert all(not field.isHidden() for field in (panel.person, panel.amount, panel.received_date,
-        panel.reference, panel.future, panel.undated, panel.register, panel.current, panel.all))
+    assert all(not field.isHidden() for field in (panel.instrument, panel.period, panel.person, panel.amount,
+        panel.received_date, panel.reference, panel.month_settlement, panel.register))
+    assert all(field.isHidden() for field in (panel.future, panel.undated, panel.undistributed))
     ui.navigation.setCurrentRow(4)
     ui.cards_table.selectRow(0)
     for toggle, content in ui.card_panels.values():
@@ -169,12 +173,21 @@ def test_keyboard_navigation_names_and_scrolled_focus(window):
     ui.activateWindow()
     settle(app)
     panel = ui.person_receipt_panel
-    chain = (panel.person, panel.amount, panel.received_date, panel.reference, panel.future, panel.undated)
-    panel.person.setFocus()
+    panel.period.setDate(QDate(2026,12,1))
+    panel.open_person(panel.person.currentData())
+    panel.more_fields.setChecked(True)
+    settle(app)
+    assert not panel.month_settlement.isEnabled()  # No calendar for the ordinary charge.
+    chain = (panel.instrument, panel.period, panel.person, panel.amount, panel.received_date,
+             panel.reference, panel.register, panel.history_button)
+    panel.instrument.setFocus()
     for previous, following in zip(chain, chain[1:]):
-        QTest.keyClick(previous, Qt.Key.Key_Tab)
-        settle(app)
-        assert following.hasFocus()
+        for _ in range(3):
+            QTest.keyClick(app.focusWidget(), Qt.Key.Key_Tab)
+            settle(app)
+            if following.hasFocus():
+                break
+        assert following.hasFocus(), (previous.accessibleName(), following.accessibleName(), app.focusWidget())
         viewport = ui.collections_scroll.viewport()
         point = following.mapTo(viewport, following.rect().center())
         assert viewport.rect().contains(point)

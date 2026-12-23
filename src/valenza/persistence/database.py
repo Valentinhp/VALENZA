@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from pathlib import Path
 import json
 import sqlite3
+from uuid import uuid4
 from typing import Generator
 
 try:
@@ -618,11 +619,18 @@ class LocalDatabase:
 
     @contextmanager
     def transaction(self) -> Generator[sqlite3.Connection, None, None]:
+        nested = self.connection.in_transaction
+        savepoint = 'valenza_' + uuid4().hex if nested else None
+        if savepoint:self.connection.execute('SAVEPOINT '+savepoint)
         try:
             yield self.connection
-            self.connection.commit()
+            if savepoint:self.connection.execute('RELEASE SAVEPOINT '+savepoint)
+            else:self.connection.commit()
         except Exception:
-            self.connection.rollback()
+            if savepoint:
+                self.connection.execute('ROLLBACK TO SAVEPOINT '+savepoint)
+                self.connection.execute('RELEASE SAVEPOINT '+savepoint)
+            else:self.connection.rollback()
             raise
 
     def migrate(self, target: int = SCHEMA_VERSION) -> None:

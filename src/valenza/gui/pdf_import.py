@@ -6,13 +6,14 @@ from calendar import monthrange
 from PySide6.QtCore import Signal, Qt, QSignalBlocker
 from PySide6.QtWidgets import (QDialog, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QFormLayout, QBoxLayout, QLineEdit, QLabel,
                               QSizePolicy, QHeaderView,
-                              QLayout, QSpinBox,
+                              QLayout, QSpinBox, QRadioButton,
                               QTableWidget, QTableWidgetItem, QPushButton, QComboBox, QCheckBox, QMessageBox, QScrollArea, QTextEdit)
 from valenza.ocr.order_import import money, validate, RECEIPT_FIELD_NAMES
 from valenza.persistence.database import DATABASE_ERRORS
 from valenza.finance.refund_repurchase import refund_repurchase_amounts
 from valenza.gui.warm_finance import apply_warm_surface, FinancialSummary, line_icon
 from valenza.gui.branding import brand_icon
+from valenza.gui.order_guidance import OrderHint, split_issue
 from valenza.gui.design_system import WarmScrollArea, FlowLayout
 
 
@@ -61,6 +62,13 @@ class ProductAssignment(QWidget):
             self.add_person.addItem('Yo' if person['is_owner'] else str(person['name']), str(person['id']))
         self.add_person.setCurrentIndex(-1)
         form.addRow(self.add_person)
+        self.equal_split = QPushButton('Dividir por igual')
+        self.equal_split.setToolTip('Reparte el importe entre las personas visibles. Los centavos sobrantes se asignan en orden.')
+        self.equal_split.clicked.connect(self._equal_split)
+        form.addRow(self.equal_split)
+        self.split_status = QLabel()
+        self.split_status.setWordWrap(True)
+        form.addRow(self.split_status)
         self.add_person.currentIndexChanged.connect(self._add_split_person)
         self.split_fields.hide()
         layout.addWidget(self.split_fields)
@@ -83,7 +91,7 @@ class ProductAssignment(QWidget):
         self.person.setVisible(not divided)
         self.shared_summary.setVisible(divided)
         self._split_changed()
-        self.divide.setText('Asignar a una persona' if divided else 'Dividir')
+        self.divide.setText('Una persona' if divided else 'Dividir')
         self.changed.emit()
 
     def _add_split_person(self, index):
@@ -92,8 +100,40 @@ class ProductAssignment(QWidget):
             field = self.amounts[person]
             self.split_fields.layout().setRowVisible(field, True)
             field.setFocus()
+            field.selectAll()
+            self._split_status()
+            self.changed.emit()
         with QSignalBlocker(self.add_person):
             self.add_person.setCurrentIndex(-1)
+
+    def _participants(self):
+        return [field for field in self.amounts.values() if not field.isHidden()]
+
+    def _equal_split(self):
+        fields = self._participants()
+        try:
+            total = self.original()
+        except ValueError:
+            return
+        if not fields or total <= 0:
+            return
+        share, extra = divmod(total, len(fields))
+        for index, field in enumerate(fields):
+            with QSignalBlocker(field):
+                field.setText(pesos(share + (index < extra)))
+        self._split_changed()
+
+    def _split_status(self):
+        if not self.divide.isChecked():
+            return
+        count = len(self._participants())
+        try:
+            total = self.original()
+            self.equal_split.setEnabled(count > 1 and total > 0)
+            message = split_issue(total, self.shares())
+            self.split_status.setText(message or ('Agrega a quien comparte el gasto.' if count < 2 else 'Reparto completo'))
+        except ValueError:
+            self.split_status.setText('Revisa los importes.')
 
     def _split_changed(self, *_):
         positive = 0
@@ -106,6 +146,7 @@ class ProductAssignment(QWidget):
                     self.split_fields.layout().setRowVisible(field, False)
             except ValueError:
                 self.split_fields.layout().setRowVisible(field, True)
+        self._split_status()
         self.shared_summary.setText(f'Compartido · {positive} personas')
         self.changed.emit()
 
@@ -254,6 +295,210 @@ class ProductRefundEditor(QWidget):
             return None
         return dict(amount_cents=money(self.repurchase_amount.text()), ordered_at=self.repurchase_date.text().strip(),
                     instrument_id=self.repurchase_instrument.currentData(), apply_surplus=self.apply_surplus.isChecked())
+
+
+class ExistingOrderRefundDialog(QDialog):
+    def __init__(self, repository, order, parent=None, *, refund=None):
+        super().__init__(parent)
+        self.repository, self.order = repository, order
+        self.refund = refund
+        self.setWindowTitle('Devolución de pedido existente')
+        self.resize(850, 550)
+        layout = QVBoxLayout(self)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        content = QWidget()
+        body = QVBoxLayout(content)
+        body.addWidget(QLabel('Selecciona el producto o concepto que devolviste.'))
+        self.product = QComboBox()
+        concepts = repository.editable_order_concepts(order)
+        sources = (order['import_evidence'] or {}).get('products', [])
+        returned = {r['product_index'] for r in order['product_refunds']}
+        self.concepts = {}
+        for i, concept in enumerate(concepts):
+            index = sources[i].get('source_index', i) if i < len(sources) else i
+            if index not in returned or refund and index == refund['product_index']:
+                self.concepts[index] = concept
+                self.product.addItem(f"{concept['description']} · ${pesos(concept['amount_cents'])}", index)
+        body.addWidget(self.product)
+        people = [p for p in repository.list_people() if p['active'] and
+                  p['id'] in {a['user_id'] for a in order['allocations']}]
+        self.editor = ProductRefundEditor(people, [i for i in repository.list_all_instruments() if i['active']],
+                                         lambda: self.current()['amount_cents'], self)
+        body.addWidget(self.editor)
+        body.addStretch()
+        scroll.setWidget(content)
+        layout.addWidget(scroll)
+        save = QPushButton('Guardar devolución y recompra')
+        save.clicked.connect(self.save)
+        save.setEnabled(bool(self.concepts))
+        layout.addWidget(save)
+        self.product.currentIndexChanged.connect(self.select_product)
+        self.editor.changed.connect(self.preview)
+        if self.concepts:
+            self.select_product()
+        if refund:
+            self.setWindowTitle('Editar devolución y acreditación')
+            self.product.setCurrentIndex(self.product.findData(refund['product_index']))
+            self.product.setEnabled(False)
+            self.editor.amount.setText(pesos(refund['amount_cents']))
+            self.editor.destination.setCurrentIndex(self.editor.destination.findData(refund['destination_id']))
+            self.editor.status.setCurrentIndex(self.editor.status.findData(refund['status']))
+            self.editor.accredited_at.setText(refund['accredited_at'] or '')
+            self.editor.allocation.divide.setChecked(True)
+            for user, field in self.editor.allocation.amounts.items():
+                adjustment = next((a for a in refund['adjustments'] if a['user_id'] == user), None)
+                field.setText(pesos(adjustment['final_cents'] if adjustment else 0))
+            self.editor.repurchase.hide()
+            save.setText('Guardar cambios de devolución')
+
+    def current(self):
+        return self.concepts[self.product.currentData()]
+
+    def select_product(self):
+        concept = self.current()
+        self.editor.product_name.setText(concept['description'])
+        participant = next((u for u, amount in concept['allocations'].items() if amount), None)
+        self.editor.allocation.person.setCurrentIndex(self.editor.allocation.person.findData(participant))
+        self.editor.amount.setText(pesos(concept['amount_cents']))
+        self.preview()
+
+    def preview(self):
+        try:
+            self.editor.summary.setText(f"Costo final a repartir: ${pesos(self.editor.net_cost())}")
+        except (ValueError, KeyError):
+            self.editor.summary.setText('Completa los importes para consultar el costo final.')
+
+    def save(self):
+        editor = self.editor
+        try:
+            proposal = dict(product_index=self.product.currentData(), amount_cents=money(editor.amount.text()),
+                            destination_id=editor.destination.currentData(), status=editor.status.currentData(),
+                            accredited_at=editor.accredited_at.text().strip() or None,
+                            final_allocations=editor.allocation.shares())
+            if sum(proposal['final_allocations'].values()) != editor.net_cost():
+                raise ValueError('El reparto debe sumar el costo final del producto.')
+            if editor.repurchase.isChecked():
+                proposal['repurchase'] = editor.repurchase_proposal()
+            if self.refund:
+                self.repository.update_product_refund(self.refund['id'], proposal)
+            else:
+                self.repository.register_product_refund(self.order['id'], proposal)
+        except (ValueError, *DATABASE_ERRORS) as error:
+            QMessageBox.warning(self, 'Revisa la devolución', str(error))
+            return
+        self.accept()
+
+
+class RefundManagementDialog(QDialog):
+    def __init__(self, repository, order_id, parent=None):
+        super().__init__(parent)
+        self.repository, self.order_id = repository, order_id
+        self.setWindowTitle('Ver, editar y eliminar devoluciones')
+        self.resize(760, 530)
+        layout = QVBoxLayout(self)
+        self.selector = QComboBox()
+        self.selector.setAccessibleName('Devolución a revisar')
+        layout.addWidget(self.selector)
+        self.detail = QTextEdit()
+        self.detail.setReadOnly(True)
+        layout.addWidget(self.detail)
+        actions = QHBoxLayout()
+        self.edit_button = QPushButton('Editar importe, destino o acreditación')
+        self.pending_button = QPushButton('Deshacer acreditación')
+        self.delete_button = QPushButton('Eliminar devolución y recompra')
+        self.delete_button.setObjectName('dangerAction')
+        for button in (self.edit_button, self.pending_button, self.delete_button):
+            actions.addWidget(button)
+        layout.addLayout(actions)
+        close = QPushButton('Cerrar')
+        close.clicked.connect(self.accept)
+        layout.addWidget(close)
+        self.selector.currentIndexChanged.connect(self.show_refund)
+        self.edit_button.clicked.connect(self.edit_refund)
+        self.pending_button.clicked.connect(self.undo_credit)
+        self.delete_button.clicked.connect(self.delete_refund)
+        self.reload()
+
+    def reload(self):
+        selected = self.selector.currentData()
+        self.order = self.repository.get_order(self.order_id)
+        self.refunds = self.repository.list_product_refunds(self.order_id)
+        with QSignalBlocker(self.selector):
+            self.selector.clear()
+            for refund in self.refunds:
+                state = 'Pendiente' if refund['status'] == 'PENDING' else 'Acreditada'
+                self.selector.addItem(f"Producto {refund['product_index'] + 1} · ${pesos(refund['amount_cents'])} MXN · {state}", refund['id'])
+            if self.selector.findData(selected) >= 0:
+                self.selector.setCurrentIndex(self.selector.findData(selected))
+        self.show_refund()
+
+    def current(self):
+        return next((r for r in self.refunds if r['id'] == self.selector.currentData()), None)
+
+    def show_refund(self, *_):
+        refund = self.current()
+        active = bool(refund and self.order['order_status'] == 'ACTIVE')
+        self.edit_button.setEnabled(active and not refund.get('repurchase'))
+        self.pending_button.setEnabled(active and refund['status'] == 'ACCREDITED' and not refund.get('repurchase'))
+        self.delete_button.setEnabled(active)
+        if not refund:
+            self.detail.setPlainText('Este pedido no tiene devoluciones registradas.')
+            return
+        names = {p['id']: p['name'] for p in self.repository.list_people()}
+        concepts = self.repository.editable_order_concepts(self.order)
+        sources = (self.order['import_evidence'] or {}).get('products', [])
+        product_name = next((c['description'] for i, c in enumerate(concepts)
+            if (sources[i].get('source_index', i) if i < len(sources) else i) == refund['product_index']), 'Producto registrado')
+        text = [f"Producto: {product_name}", f"Importe: ${pesos(refund['amount_cents'])} MXN", f"Destino: {refund['destination_name']}",
+                'Estado: ' + ('Acreditada' if refund['status'] == 'ACCREDITED' else 'Pendiente, sin efecto en saldos'),
+                'Fecha de acreditación: ' + (refund['accredited_at'] or 'Sin acreditar'),
+                'Pedido: ' + ('Activo' if active else 'Anulado; sin efecto en saldos'), '', 'Reparto del producto:']
+        text.extend(f"{names.get(a['user_id'], a['user_id'])}: ${pesos(a['original_cents'])} → ${pesos(a.get('effective_final_cents', a['final_cents']))} MXN" for a in refund['adjustments'])
+        if refund['repurchase']:
+            text.extend(['', f"Recompra vinculada: ${pesos(refund['repurchase']['charged_cents'])} MXN",
+                         'Para rehacer esta devolución, elimínala junto con su recompra; después puedes registrarla de nuevo.'])
+        text.extend(['', 'Deshacer acreditación devuelve el reembolso a pendiente y revierte su efecto en saldos y participaciones.',
+                     'Eliminar quita la devolución y anula su recompra vinculada. El historial de cambios se conserva.',
+                     'Estas acciones solo modifican los registros de Valenza, no las operaciones del banco.'])
+        self.detail.setPlainText('\n'.join(text))
+
+    def edit_refund(self):
+        refund = self.current()
+        if refund:
+            ExistingOrderRefundDialog(self.repository, self.repository.get_order(self.order_id), self, refund=refund).exec()
+            self.reload()
+
+    def undo_credit(self):
+        refund = self.current()
+        if not refund:
+            return
+        if QMessageBox.question(self, 'Deshacer acreditación',
+                f"El reembolso de ${pesos(refund['amount_cents'])} MXN volverá a pendiente. Se revertirán sus efectos en los saldos y el reparto. ¿Continuar?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        proposal = dict(product_index=refund['product_index'], amount_cents=refund['amount_cents'],
+                        destination_id=refund['destination_id'], status='PENDING', accredited_at=None,
+                        final_allocations={a['user_id']: a['final_cents'] for a in refund['adjustments']})
+        try:
+            self.repository.update_product_refund(refund['id'], proposal)
+        except (ValueError, *DATABASE_ERRORS) as error:
+            QMessageBox.warning(self, 'Revisa la devolución', str(error))
+        self.reload()
+
+    def delete_refund(self):
+        refund = self.current()
+        if not refund:
+            return
+        if QMessageBox.question(self, 'Eliminar devolución',
+                f"¿Eliminar el reembolso de ${pesos(refund['amount_cents'])} MXN y revertir sus efectos? Si tiene recompra, también se anulará. El pedido original se conserva.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self.repository.delete_product_refund(refund['id'])
+        except (ValueError, *DATABASE_ERRORS) as error:
+            QMessageBox.warning(self, 'Revisa la devolución', str(error))
+        self.reload()
 
 
 class RefundRepurchaseDialog(QDialog):
@@ -467,33 +712,55 @@ class ImportPreview(QDialog):
         secondary = QGridLayout()
         self.fields = {}
         for key, label in [('date', 'Fecha (AAAA-MM-DD)'), ('number', 'Número de comprobante'),
-                           ('payment', 'Medio de pago extraído'), ('discount', 'Descuento'),
-                           ('refund', 'Devolución incluida en PDF'), ('charged', 'Cargo bancario original'),
-                           ('paid', 'Total pagado neto')] + (
+                           ('payment', 'Medio de pago extraído'), ('discount', 'Descuento de la compra (sin devolución)'),
+                           ('refund', 'Devolución incluida en PDF'), ('charged', 'Cargo después del descuento, antes de devolución'),
+                           ('paid', 'Neto del PDF después de descuento y devolución')] + (
                                [('service', 'Servicio'), ('company', 'Compañía'), ('time', 'Hora (HH:MM:SS)')]
                                if self.is_service else [('time', 'Hora')] if draft.get('time') else []):
             value = draft[key]
             edit = QLineEdit('' if value is None else pesos(value) if isinstance(value, int) else value)
             edit.setAccessibleName(label + ', leído del comprobante')
             self.fields[key] = edit
+            explanations = {
+                'discount': 'Solo descuento o cupón de la compra. No incluyas el reembolso. Productos menos este descuento debe dar el cargo.',
+                'charged': 'Importe cobrado después del descuento y antes del reembolso. No es la suma original de productos ni el neto después de devolver.',
+                'refund': 'Importe de devolución indicado por el comercio, aunque siga pendiente en el banco. Su estado se confirma abajo.',
+                'paid': 'Importe final del comprobante después del descuento y la devolución. No confirma que el banco ya recibió el reembolso.',
+            }
+            if key in explanations:
+                edit.setToolTip(explanations[key])
             if key not in ('date', 'paid'):
                 index = len([k for k in self.fields if k not in ('date', 'paid')]) - 1
                 row, column = divmod(index, 3)
-                secondary.addWidget(QLabel(label), row * 2, column)
+                caption=QLabel(label);caption.setWordWrap(True);caption.setMinimumWidth(0)
+                secondary.addWidget(caption, row * 2, column)
                 secondary.addWidget(edit, row * 2 + 1, column)
-        self.merchant = QLineEdit('Recarga ' + draft['company'] if self.is_service else draft.get('merchant', 'Mercado Pago'))
+        from valenza.gui.order_names import choices, picker, populate
+        names, merchants = choices(repository, draft)
+        self.order_title = picker('Título del pedido')
+        populate(self.order_title, names, names[0])
+        self.merchant_picker = picker('Comercio del comprobante')
+        populate(self.merchant_picker, merchants, draft.get('merchant') or draft.get('company') or 'Mercado Pago')
+        self.merchant = self.merchant_picker.lineEdit()
+        title_row = QHBoxLayout()
+        title_row.addWidget(QLabel('Título del pedido'))
+        title_row.addWidget(self.order_title, 1)
+        header_layout.addLayout(title_row)
         self.merchant.setAccessibleName('Comercio del comprobante, obligatorio')
         self.instrument = QComboBox()
+        self.instrument.setMinimumContentsLength(12)
+        self.instrument.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.instrument.setAccessibleName('Cuenta o tarjeta del comprobante, obligatoria')
         self.instrument.addItem('Selecciona la tarjeta o medio de pago', None)
         for instrument in repository.list_all_instruments():
             if instrument['active']:
                 self.instrument.addItem(brand_icon(instrument['institution_name'], 'institution'), str(instrument['alias']), instrument['id'])
-        for row, column, label, widget in [(0, 0, 'Comercio', self.merchant),
+        for row, column, label, widget in [(0, 0, 'Comercio', self.merchant_picker),
                                            (0, 2, 'Fecha', self.fields['date']),
                                            (1, 0, 'Tarjeta / instrumento', self.instrument),
-                                           (1, 2, 'Total pagado neto', self.fields['paid'])]:
-            essential.addWidget(QLabel(label), row, column)
+                                           (1, 2, 'Neto del PDF (después de devolución)', self.fields['paid'])]:
+            caption=QLabel(label);caption.setWordWrap(True);caption.setMinimumWidth(0)
+            essential.addWidget(caption, row, column)
             essential.addWidget(widget, row, column + 1)
         header_layout.addLayout(essential)
         self.details_toggle = QPushButton('Mostrar detalles del comprobante')
@@ -501,6 +768,17 @@ class ImportPreview(QDialog):
         self.details_toggle.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         header_layout.addWidget(self.details_toggle)
         details_layout.addLayout(secondary)
+        if not self.is_service:
+            field_guide = QLabel('Productos: suma de cantidades × precios, antes de descuentos y devoluciones.\n'
+                'Descuento: solo cupón o rebaja; no incluye la devolución.\n'
+                'Cargo: productos menos descuento, antes de la devolución.\n'
+                'Devolución: reembolso indicado en el PDF, recibido o pendiente.\n'
+                'Neto del PDF: cargo menos devolución; no es la deuda actual de la tarjeta.')
+            field_guide.setWordWrap(True)
+            details_layout.addWidget(field_guide)
+            self.reconcile_amounts_button = QPushButton('Calcular cargo y descuento desde neto + devolución')
+            self.reconcile_amounts_button.clicked.connect(self._reconcile_receipt_amounts)
+            details_layout.addWidget(self.reconcile_amounts_button)
         warning = QLabel('\n'.join(draft['warnings']) + '\nLas participaciones suman el valor original. Descuentos y devoluciones no se reparten automáticamente.')
         warning.setWordWrap(True)
         details_layout.addWidget(warning)
@@ -527,24 +805,48 @@ class ImportPreview(QDialog):
             self.details_toggle.setChecked(True)
         layout.addWidget(self.header, 0)
         self.msi_enabled = QCheckBox('Compra a MSI')
-        self.msi_enabled.setVisible(not self.is_service)
+        self.msi_enabled.hide()
+        payment_choice = QWidget()
+        payment_layout = QVBoxLayout(payment_choice)
+        payment_layout.setContentsMargins(0, 0, 0, 0)
+        payment_layout.addWidget(QLabel('¿Cómo pagaste esta compra?'))
+        self.single_payment = QRadioButton('Un solo pago')
+        self.installment_payment = QRadioButton('Meses sin intereses (MSI)')
+        self.single_payment.setChecked(True)
+        payment_layout.addWidget(self.single_payment)
+        payment_layout.addWidget(self.installment_payment)
+        self.installment_payment.toggled.connect(self.msi_enabled.setChecked)
+        self.msi_enabled.toggled.connect(self.installment_payment.setChecked)
+        payment_choice.setVisible(not self.is_service)
+        layout.addWidget(payment_choice)
         self.msi_options = QWidget()
-        msi_layout = QHBoxLayout(self.msi_options)
+        msi_layout = QFormLayout(self.msi_options)
+        msi_layout.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         msi_layout.setContentsMargins(0, 0, 0, 0)
         self.msi_count = QSpinBox(); self.msi_count.setRange(2,60); self.msi_count.setValue(3)
         self.msi_count.setAccessibleName('Número de mensualidades del comprobante')
         self.msi_first_due = QLineEdit(); self.msi_first_due.setPlaceholderText('AAAA-MM-DD')
         self.msi_first_due.setAccessibleName('Primer vencimiento MSI confirmado manualmente')
-        msi_layout.addWidget(QLabel('Mensualidades')); msi_layout.addWidget(self.msi_count)
-        msi_layout.addWidget(QLabel('Primer vencimiento')); msi_layout.addWidget(self.msi_first_due)
+        self.msi_first_due.setToolTip('Confirma la fecha de la primera mensualidad con tu banco; no es la fecha de compra.')
+        msi_layout.addRow('Mensualidades',self.msi_count)
+        msi_layout.addRow('Primer vencimiento',self.msi_first_due)
+        self.msi_suggest=QPushButton('Usar fecha sugerida por la tarjeta')
+        self.msi_suggest.clicked.connect(lambda:self._suggest_msi_due(force=True))
+        msi_layout.addRow(self.msi_suggest)
+        self.msi_enabled.toggled.connect(self._suggest_msi_due)
+        self.instrument.currentIndexChanged.connect(self._suggest_msi_due)
+        self.fields['date'].textChanged.connect(self._suggest_msi_due)
         self.msi_options.hide()
         self.msi_enabled.toggled.connect(self.msi_options.setVisible)
-        layout.addWidget(self.msi_enabled); layout.addWidget(self.msi_options)
+        layout.addWidget(self.msi_options)
         self.msi_preview = QLabel(); self.msi_preview.setWordWrap(True)
         self.msi_preview.hide();layout.addWidget(self.msi_preview)
         self.msi_enabled.toggled.connect(self.update_msi_preview)
         self.msi_count.valueChanged.connect(self.update_msi_preview)
         self.fields['charged'].textChanged.connect(self.update_msi_preview)
+        for key in ('paid', 'discount', 'refund'):
+            self.fields[key].textChanged.connect(self.update_msi_preview)
+        self.msi_first_due.textChanged.connect(self.update_msi_preview)
         self.people = [p for p in repository.list_people() if p['active']]
         self.table = QTableWidget(0, 4)
         self.table.setHorizontalHeaderLabels(['Producto', 'Cantidad', 'Precio unitario', 'Persona / Dividir'])
@@ -567,7 +869,7 @@ class ImportPreview(QDialog):
         self.table.setColumnWidth(2, 125)
         self.table.setColumnWidth(3, 300)
         toolbar = FlowLayout()
-        self.all_for_me = QPushButton('Todo para Yo')
+        self.all_for_me = QPushButton('Todo para mí')
         self.all_for_me.clicked.connect(lambda: self.assign_all(next((str(p['id']) for p in self.people if p['is_owner']), None)))
         self.all_for_me.setEnabled(any(p['is_owner'] for p in self.people))
         toolbar.addWidget(self.all_for_me)
@@ -582,16 +884,26 @@ class ImportPreview(QDialog):
         self.all_for_person.setEnabled(bool(self.people))
         self.all_for_person.clicked.connect(lambda: self.assign_all(self.bulk_person.currentData()))
         toolbar.addWidget(self.all_for_person)
+        self.undo_assignment = QPushButton('Deshacer reparto')
+        self.undo_assignment.setToolTip('Recupera el reparto anterior a la última asignación de todo el pedido.')
+        self.undo_assignment.clicked.connect(self._restore_assignments)
+        self.undo_assignment.hide()
+        toolbar.addWidget(self.undo_assignment)
         layout.addLayout(toolbar, 0)
         layout.addWidget(self.table, 0)
         self.refund_editor = ProductRefundEditor(self.people, [i for i in repository.list_all_instruments() if i['active']],
             lambda: self.product_original(self.refund_source), self)
         self.refund_editor.hide()
         layout.addWidget(self.refund_editor, 0)
+        self.refund_notice = QLabel()
+        self.refund_notice.setWordWrap(True)
+        layout.addWidget(self.refund_notice)
         self.footer = QWidget()
         self.footer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         footer_layout = QVBoxLayout(self.footer)
         footer_layout.setContentsMargins(0, 0, 0, 0)
+        self.guide = OrderHint(self.scroll_area)
+        root.addWidget(self.guide)
         self.assignment_totals = FinancialSummary()
         self.assignment_totals.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         self.assignment_totals.setWordWrap(True)
@@ -601,11 +913,21 @@ class ImportPreview(QDialog):
             self.add_row(product, source_index=index)
         self.update_totals()
         add = QPushButton('Agregar producto')
-        add.clicked.connect(lambda: self.add_row(dict(description='', quantity=1, unit=0)))
+        def add_product():
+            self.add_row(dict(description='', quantity=1, unit=0))
+            row = self.table.rowCount() - 1
+            self.table.setCurrentCell(row, 0)
+            self.scroll_area.ensureWidgetVisible(self.table)
+            self.table.scrollToItem(self.table.item(row, 0))
+            self.table.editItem(self.table.item(row, 0))
+        add.clicked.connect(add_product)
+        self.add_product = add
         product_actions = FlowLayout()
         product_actions.addWidget(add)
         remove = QPushButton('Eliminar producto seleccionado')
         remove.clicked.connect(self.remove_row)
+        remove.setEnabled(self.table.currentRow() >= 0)
+        self.table.currentCellChanged.connect(lambda row, *_: remove.setEnabled(row >= 0))
         product_actions.addWidget(remove)
         layout.insertLayout(layout.indexOf(self.table), product_actions)
         if self.is_service:
@@ -639,14 +961,38 @@ class ImportPreview(QDialog):
         self.refund_editor.changed.connect(self.update_totals)
         for key in ('discount', 'refund', 'paid', 'charged'):
             self.fields[key].textChanged.connect(self.update_totals)
+        self.fields['refund'].textChanged.connect(self._update_refund_notice)
+        self.refund_editor.changed.connect(self.update_msi_preview)
+        self._update_refund_notice()
+        self.instrument.currentIndexChanged.connect(self._default_refund_destination)
+        if not self.is_service and self.table.rowCount() == 1 and draft.get('refund', 0):
+            self.table.selectRow(0)
+            self.refund_toggle.setChecked(True)
+            self._toggle_refund(True)
         self.table.horizontalHeader().sectionResized.connect(lambda *_: self.table.resizeRowsToContents())
         self.details_toggle.toggled.connect(lambda *_: self._fit_review_table())
+        self.instrument.currentIndexChanged.connect(self.update_totals)
+        self.review_confirmation.toggled.connect(self.update_totals)
+        self.msi_enabled.toggled.connect(self.update_totals)
+        self.msi_first_due.textChanged.connect(self.update_totals)
+        self.merchant.textChanged.connect(self.update_totals)
+        self.fields['date'].textChanged.connect(self.update_totals)
+        self.update_totals()
+
+    def _suggest_msi_due(self,*_,force=False):
+        if not self.msi_enabled.isChecked():return
+        if not force and self.msi_first_due.text().strip() and self.msi_first_due.text().strip()!=getattr(self,'_last_suggested_due',None):return
+        from valenza.persistence.bank_periods import normal_due
+        due=normal_due(self.repository.database.connection,self.instrument.currentData(),self.fields['date'].text().strip())
+        if due:
+            self._last_suggested_due=due;self.msi_first_due.setText(due)
 
     def _fit_review_table(self):
         if not hasattr(self, 'table'):
             return
         self.header.layout().activate()
-        self.header.setMaximumHeight(self.header.sizeHint().height())
+        wanted=self.header.layout().totalHeightForWidth(max(100,self.scroll_area.viewport().width()))
+        self.header.setMaximumHeight(max(wanted,self.header.sizeHint().height()))
         if hasattr(self, 'footer'):
             self.footer.layout().setDirection(QBoxLayout.Direction.LeftToRight if self.width() >= 1000 else QBoxLayout.Direction.TopToBottom)
             self.footer.layout().activate()
@@ -703,6 +1049,47 @@ class ImportPreview(QDialog):
             self.table.removeRow(self.table.currentRow())
             self.update_totals()
 
+    def _reconcile_receipt_amounts(self):
+        try:
+            gross = sum(self.product_original(self.table.cellWidget(row, 3)) for row in range(self.table.rowCount()))
+            net = money(self.fields['paid'].text())
+            refund = money(self.fields['refund'].text())
+            charge = net + refund
+            discount = gross - charge
+            if discount < 0:
+                raise ValueError('El neto más la devolución supera el total de productos. Revisa los precios, el neto y la devolución; no se cambiaron los campos.')
+            message = (f'Con los importes actuales:\n\nProductos: ${pesos(gross)} MXN\n'
+                f'Neto del PDF: ${pesos(net)} MXN\nDevolución: ${pesos(refund)} MXN\n\n'
+                f'Cargo antes de devolución: ${pesos(net)} + ${pesos(refund)} = ${pesos(charge)} MXN\n'
+                f'Descuento calculado: ${pesos(gross)} − ${pesos(charge)} = ${pesos(discount)} MXN\n\n'
+                'Se actualizarán solo cargo y descuento. Confirma que neto y devolución son los del PDF. ¿Aplicar?')
+            if QMessageBox.question(self, 'Revisar cálculo del comprobante', message,
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                return
+            self.fields['discount'].setText(pesos(discount))
+            self.fields['charged'].setText(pesos(charge))
+            self.update_totals()
+            self.update_msi_preview()
+        except ValueError as error:
+            QMessageBox.warning(self, 'Revisa los importes', str(error))
+
+    def _default_refund_destination(self, *_):
+        if self.refund_editor.destination.currentData() is None:
+            self.refund_editor.destination.setCurrentIndex(
+                self.refund_editor.destination.findData(self.instrument.currentData()))
+
+    def _update_refund_notice(self, *_):
+        try:
+            amount = money(self.fields['refund'].text())
+        except ValueError:
+            amount = 0
+        self.refund_notice.setVisible(amount > 0 and not self.is_service)
+        self.refund_notice.setText(f'Devolución detectada en el PDF: ${pesos(amount)} MXN. '
+            'Selecciona el producto y pulsa «Asignar devolución al producto seleccionado». '
+            'Pendiente de recibir no reduce tu deuda. Confirma la acreditación solo cuando llegue el dinero; '
+            'el neto del comprobante no confirma que el banco lo haya recibido.')
+
     def _toggle_refund(self, enabled):
         if self.is_service:
             return
@@ -717,6 +1104,8 @@ class ImportPreview(QDialog):
             editor.product_name.setText('Devuelto: ' + self.table.item(row, 0).text())
             editor.product_name.setToolTip(self.table.item(row, 0).text())
             editor.amount.setText(self.fields['refund'].text())
+            if editor.destination.currentData() is None:
+                editor.destination.setCurrentIndex(editor.destination.findData(self.instrument.currentData()))
             editor.allocation.divide.setChecked(False)
             editor.allocation.person.setCurrentIndex(editor.allocation.person.findData(self.refund_source.person.currentData()))
             self.refund_toggle.setText('Quitar asignación de devolución')
@@ -725,6 +1114,7 @@ class ImportPreview(QDialog):
             self.refund_toggle.setText('Asignar devolución al producto seleccionado')
         self.refund_editor.setVisible(enabled)
         self.update_totals()
+        self.update_msi_preview()
 
     def _refund_proposal(self):
         if self.refund_source is None:
@@ -743,11 +1133,33 @@ class ImportPreview(QDialog):
             result['repurchase'] = editor.repurchase_proposal()
         return result
 
-    def assign_all(self, person):
+    def _restore_assignments(self):
         for row in range(self.table.rowCount()):
             assignment = self.table.cellWidget(row, 3)
-            assignment.divide.setChecked(False)
-            assignment.person.setCurrentIndex(assignment.person.findData(person))
+            if assignment not in self._prior_assignments:
+                continue
+            person, divided, amounts = self._prior_assignments[assignment]
+            with QSignalBlocker(assignment):
+                assignment.person.setCurrentIndex(assignment.person.findData(person))
+                assignment.divide.setChecked(divided)
+                if divided:
+                    for key, value in amounts.items():
+                        assignment.amounts[key].setText(value)
+        self._prior_assignments.clear()
+        self.undo_assignment.hide()
+        self.update_totals()
+
+    def assign_all(self, person):
+        self._prior_assignments = {}
+        for row in range(self.table.rowCount()):
+            assignment = self.table.cellWidget(row, 3)
+            self._prior_assignments[assignment] = (
+                assignment.person.currentData(), assignment.divide.isChecked(),
+                {key: field.text() for key, field in assignment.amounts.items()})
+            with QSignalBlocker(assignment):
+                assignment.divide.setChecked(False)
+                assignment.person.setCurrentIndex(assignment.person.findData(person))
+        self.undo_assignment.setVisible(bool(self._prior_assignments))
         self.update_totals()
 
     def _show_refund_outcome(self, proposed, before, after, gross):
@@ -793,6 +1205,8 @@ class ImportPreview(QDialog):
         existing_found = False
         for identity in self.repository.find_import_duplicates(self.draft):
             saved = self.repository.get_order(identity)
+            if not saved or saved['order_status'] != 'ACTIVE':
+                continue
             evidence = saved.get('import_evidence') or {}
             same_receipt = (self.draft.get('fingerprint') and evidence.get('fingerprint') == self.draft['fingerprint']) or (
                 self.draft.get('number') and evidence.get('number') == self.draft['number'])
@@ -906,19 +1320,119 @@ class ImportPreview(QDialog):
                 self.refund_editor.outcome.setPlainText('Vista previa pendiente: ' + str(error))
                 self.refund_editor.outcome.show()
                 self.refund_preview_data = None
+        self._guide_import()
         self.table.resizeRowsToContents()
         self._fit_review_table()
 
+    def _guide_import(self):
+        hint = self.guide.set_hint
+        total = 0
+        for row in range(self.table.rowCount()):
+            assignment = self.table.cellWidget(row, 3)
+            if assignment is None:
+                continue
+            assignment._split_status()
+            prefix = f'Producto {row+1}. '
+            if not self.table.item(row, 0).text().strip():
+                return hint(prefix+'Escribe la descripción.', self.table, (row, 0))
+            try:
+                count = int(self.table.item(row, 1).text())
+                if count < 1:
+                    raise ValueError
+            except ValueError:
+                return hint(prefix+'Escribe una cantidad entera mayor que cero.', self.table, (row, 1))
+            try:
+                gross = count * money(self.table.item(row, 2).text())
+            except ValueError:
+                return hint(prefix+'Revisa el precio por unidad.', self.table, (row, 2))
+            total += gross
+            try:
+                issue = split_issue(gross, assignment.shares())
+            except ValueError as error:
+                issue = str(error)
+            if issue:
+                return hint(prefix+issue, self.table, (row, 3))
+        if not self.table.rowCount():
+            return hint('Agrega al menos un producto.', getattr(self, 'add_product', self.table))
+        if not self.merchant.text().strip():
+            return hint('Escribe el comercio.', self.merchant)
+        try:
+            date.fromisoformat(self.fields['date'].text().strip())
+        except ValueError:
+            return hint('Revisa la fecha de compra (AAAA-MM-DD).', self.fields['date'])
+        if self.instrument.currentData() is None:
+            return hint('Elige la tarjeta o cuenta con la que pagaste.', self.instrument)
+        for key in ('paid', 'discount', 'refund', 'charged'):
+            try:
+                money(self.fields[key].text())
+            except ValueError:
+                return hint('Revisa el importe de ' + RECEIPT_FIELD_NAMES[key].lower() + '.',
+                            self.fields[key], reveal=None if key == 'paid' else self.details_toggle)
+        charge = total - money(self.fields['discount'].text())
+        difference = charge - money(self.fields['refund'].text()) - money(self.fields['paid'].text())
+        if difference:
+            return hint(f'El neto difiere por ${pesos(abs(difference))}. Revisa los precios y descuentos.', self.fields['discount'], reveal=self.details_toggle)
+        if charge != money(self.fields['charged'].text()):
+            return hint('Revisa el cargo original y el descuento del comprobante.', self.fields['charged'], reveal=self.details_toggle)
+        if self.draft.get('review_fields') and not self.review_confirmation.isChecked():
+            return hint('Comprueba los campos señalados y confirma la revisión.', self.review_confirmation)
+        if self.msi_enabled.isChecked():
+            try:
+                self._msi_dates()
+            except ValueError:
+                return hint('Revisa el primer vencimiento (AAAA-MM-DD).', self.msi_first_due)
+        if money(self.fields['refund'].text()) and self.refund_source is None:
+            return hint('Hay una devolución. Selecciona el producto para asignarla.', self.table)
+        if self.refund_source is not None:
+            try:
+                self._refund_proposal()
+            except ValueError:
+                return hint('Revisa el importe y el reparto de la devolución.', self.refund_editor.amount)
+        count = self.table.rowCount()
+        products = '1 producto' if count == 1 else f'{count} productos'
+        net = money(self.fields['paid'].text())
+        hint(f'{products} · Antes de descuentos ${pesos(total)} · Neto ${pesos(net)}')
+
+    def _msi_dates(self):
+        try:
+            first = date.fromisoformat(self.msi_first_due.text().strip())
+        except ValueError:
+            raise ValueError('Confirma el primer vencimiento MSI con una fecha válida (AAAA-MM-DD).') from None
+        dates = []
+        for offset in range(self.msi_count.value()):
+            index = first.year * 12 + first.month - 1 + offset
+            year, month = divmod(index, 12)
+            dates.append(date(year, month + 1, min(first.day, monthrange(year, month + 1)[1])).isoformat())
+        return tuple(dates)
+
     def update_msi_preview(self, *_):
         self.msi_preview.setVisible(self.msi_enabled.isChecked())
+        if hasattr(self, 'save_button'):
+            self.save_button.setText('Guardar compra a MSI' if self.msi_enabled.isChecked() else 'Confirmar y guardar pedido')
+        if not self.msi_enabled.isChecked():
+            return
         try:
             charge = money(self.fields['charged'].text())
+            if charge <= 0:
+                raise ValueError
             each,residue = divmod(charge,self.msi_count.value())
             amounts = [each+(i<residue) for i in range(self.msi_count.value())]
-            self.msi_preview.setText('Un solo pedido y un plan. Cuotas: '+', '.join(pesos(v) for v in amounts)
-                + ' MXN. Confirma las fechas; los pagos bancarios siguen siendo globales.')
+            try:
+                dates = self._msi_dates()
+                schedule = '\n'.join(f'{i+1} de {len(amounts)} · {date.fromisoformat(due).strftime("%d/%m/%Y")} · ${pesos(amount)} MXN'
+                                     for i, (due, amount) in enumerate(zip(dates, amounts)))
+            except ValueError as error:
+                schedule = str(error)
+            refund = money(self.fields['refund'].text())
+            refund_state = ('acreditada' if self.refund_source is not None
+                            and self.refund_editor.status.currentData() == 'ACCREDITED' else 'pendiente de recibir')
+            self.msi_preview.setText(f'Cargo original después de descuentos: ${pesos(charge)} MXN · {len(amounts)} mensualidades sin intereses\n'
+                + 'Cuotas: '+', '.join('$'+pesos(v) for v in amounts) + ' MXN\n' + schedule
+                + (f'\nDevolución {refund_state}: ${pesos(refund)} MXN.' if refund else '')
+                + '\nEl reembolso se registra por separado una sola vez. No modifica automáticamente las cuotas originales del banco.'
+                + '\nUn pedido · Un plan MSI · Sin pagos registrados.')
         except ValueError:
-            self.msi_preview.setText('Revisa el cargo bancario para calcular las cuotas.')
+            self.msi_preview.setText('Revisa el cargo original después de descuentos para calcular las cuotas; debe ser positivo.')
 
     def save(self):
         try:
@@ -970,13 +1484,9 @@ class ImportPreview(QDialog):
             if self.msi_enabled.isChecked():
                 if self.is_service:
                     raise ValueError('Una recarga no admite MSI.')
-                first = date.fromisoformat(self.msi_first_due.text().strip())
-                dates = []
-                for offset in range(self.msi_count.value()):
-                    index = first.year*12+first.month-1+offset
-                    year, month = index//12, index%12+1
-                    dates.append(date(year,month,min(first.day,monthrange(year,month)[1])).isoformat())
+                dates = self._msi_dates()
             self.repository.create_order(order_id=str(uuid4()), ordered_at=draft['date'],
+                title=self.order_title.currentText().strip() or self.order_title.itemText(0),
                 merchant=self.merchant.text(), instrument_id=str(self.instrument.currentData()),
                 original_cents=original, discount_cents=draft['discount'], charged_cents=draft['charged'],
                 allocations=tuple(dict(user_id=person, amount_cents=amount) for person, amount in totals.items()),

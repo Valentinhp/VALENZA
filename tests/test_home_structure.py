@@ -58,6 +58,7 @@ def test_home_structure_preserves_amounts_actions_and_database(size, tmp_path, m
     window.dashboard_movements_toggle.click()
     assert all(not window.dashboard_movements.item(i).isHidden() for i in range(window.dashboard_movements.count()))
     window.dashboard_summary_toggle.click()
+    window.dashboard_complete_toggle.setChecked(True)
     assert window.dashboard_expected.isVisible()
     window.dashboard_result_toggle.click()
     assert window.dashboard_result_details.isVisible() and window.dashboard_result_details.toPlainText()

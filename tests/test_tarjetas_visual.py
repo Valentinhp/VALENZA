@@ -85,6 +85,8 @@ def test_card_buttons_preserve_operation_types(tmp_path, monkeypatch):
     def button(text):
         return next(b for b in window.pages.widget(4).findChildren(QPushButton) if b.text() == text)
     summary = repo.dashboard_summary()
+    from PySide6.QtCore import QDate
+    window.bank_period_picker.setDate(QDate(2026,10,1))
     window.bank_query_amount.setText('305.00')
     window.bank_closing_date.setText('2026-10-10')
     window.bank_due_date.setText('2026-10-20')
@@ -115,7 +117,8 @@ def test_card_buttons_preserve_operation_types(tmp_path, monkeypatch):
     assert repo.list_installments('card')[0]['remaining_cents'] == 10000
     assert repo.count('user_payment') == 0
     window.cards_table.selectRow(0)
-    window.card_closing_day.setText('10'); window.card_due_day.setText('25')
+    from PySide6.QtCore import QDate
+    window.card_closing_day.setDate(QDate(2026,10,10)); window.card_due_day.setDate(QDate(2026,10,25))
     button('Guardar fechas').click()
     assert repo.list_card_summaries()[0]['closing_day'] == 10
     window.admin_card_name.setText('Updated synthetic card')

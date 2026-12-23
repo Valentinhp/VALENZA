@@ -53,10 +53,17 @@ def test_shared_summary_does_not_claim_owner_and_reduces_zero_fields(preview):
     assert not row.amounts['friend'].isHidden()
 
 
+def attach_pending_refund(dialog):
+    dialog.table.selectRow(0)
+    dialog.refund_toggle.setChecked(True)
+    dialog._toggle_refund(True)
+
+
 def test_import_msi_single_order_preserves_amounts_and_dates(preview):
     dialog,repo,errors=preview
     dialog.msi_enabled.setChecked(True);dialog.msi_count.setValue(3)
     dialog.msi_first_due.setText('2026-01-31')
+    attach_pending_refund(dialog)
     dialog.save()
     assert not errors and len(repo.list_orders())==1
     order=repo.get_order(repo.list_orders()[0]['id'])
@@ -72,6 +79,118 @@ def test_import_msi_invalid_first_date_has_no_partial_records(preview):
     before=repo.database.connection.total_changes
     dialog.save()
     assert errors and not repo.list_orders() and repo.database.connection.total_changes==before
+
+
+@pytest.mark.parametrize('accepted', [True, False])
+def test_reconcile_missing_discount_with_current_net_without_double_refund(preview, monkeypatch, accepted):
+    dialog, repo, errors = preview
+    dialog.fields['discount'].setText('0.00')
+    dialog.fields['charged'].setText('300.00')
+    messages = []
+    def confirm(parent, title, message, *args):
+        messages.append(message)
+        return QMessageBox.StandardButton.Yes if accepted else QMessageBox.StandardButton.No
+    monkeypatch.setattr(QMessageBox, 'question', confirm)
+    dialog._reconcile_receipt_amounts()
+    assert not errors
+    assert 'Descuento calculado: $300.00 − $280.00 = $20.00 MXN' in messages[0]
+    assert dialog.fields['discount'].text() == ('20.00' if accepted else '0.00')
+    assert dialog.fields['charged'].text() == ('280.00' if accepted else '300.00')
+    assert dialog.fields['paid'].text() == '250.00'
+    assert dialog.fields['refund'].text() == '30.00'
+    assert not repo.list_orders()
+
+
+def test_reconcile_impossible_net_leaves_capture_untouched(preview):
+    dialog, repo, errors = preview
+    dialog.fields['paid'].setText('400.00')
+    before = {key: edit.text() for key, edit in dialog.fields.items()}
+    dialog._reconcile_receipt_amounts()
+    assert errors and 'supera' in errors[-1]
+    assert before == {key: edit.text() for key, edit in dialog.fields.items()}
+    assert not repo.list_orders()
+
+
+def test_msi_choice_previews_exact_schedule_and_preserves_family_total(preview):
+    dialog, repo, errors = preview
+    for row in range(dialog.table.rowCount()):
+        select(assignment(dialog, row), 'friend')
+    dialog.installment_payment.setChecked(True)
+    dialog.msi_count.setValue(3)
+    dialog.msi_first_due.setText('2026-01-31')
+    attach_pending_refund(dialog)
+    preview_text = dialog.msi_preview.text()
+    assert '1 de 3 · 31/01/2026 · $93.34 MXN' in preview_text
+    assert '2 de 3 · 28/02/2026 · $93.33 MXN' in preview_text
+    assert '3 de 3 · 31/03/2026 · $93.33 MXN' in preview_text
+    assert dialog.save_button.text() == 'Guardar compra a MSI'
+    assert repo.list_orders() == []
+    dialog.save()
+    assert not errors
+    assert len(repo.list_orders()) == 1
+    order = repo.get_order(repo.list_orders()[0]['id'])
+    assert order['original_cents'] == 30000
+    assert order['charged_cents'] == 28000
+    assert [i['principal_cents'] for i in order['installments']] == [9334, 9333, 9333]
+    assert repo.family_statement('friend')['assigned_cents'] == 30000
+    assert repo.count('institution_payment') == repo.count('user_payment') == 0
+
+
+def test_switching_back_to_single_payment_does_not_create_plan(preview):
+    dialog, repo, errors = preview
+    dialog.installment_payment.setChecked(True)
+    dialog.msi_first_due.setText('invalid')
+    assert 'fecha válida' in dialog.msi_preview.text()
+    dialog.single_payment.setChecked(True)
+    assert not dialog.msi_enabled.isChecked()
+    assert dialog.msi_preview.isHidden()
+    dialog.save()
+    assert not errors
+    order = repo.get_order(repo.list_orders()[0]['id'])
+    assert order['purchase_mode'] == 'CASH'
+    assert not order['installments']
+
+
+def test_net_changes_update_preview_and_inconsistent_totals_cannot_save(preview):
+    dialog, repo, errors = preview
+    dialog.installment_payment.setChecked(True)
+    dialog.msi_first_due.setText('2026-11-05')
+    dialog.fields['refund'].setText('40.00')
+    dialog.fields['paid'].setText('240.00')
+    assert 'Cargo original después de descuentos: $280.00 MXN' in dialog.msi_preview.text()
+    assert '1 de 3 · 05/11/2026 · $93.34 MXN' in dialog.msi_preview.text()
+    dialog.fields['discount'].setText('25.00')
+    dialog.save()
+    assert errors and not repo.list_orders()
+
+
+def test_msi_refund_requires_explicit_association(preview):
+    dialog, repo, errors = preview
+    dialog.installment_payment.setChecked(True)
+    dialog.msi_first_due.setText('2026-11-05')
+    dialog.fields['refund'].setText('280.00')
+    dialog.fields['paid'].setText('0.00')
+    dialog.save()
+    assert errors and 'Asigna la devolución' in errors[-1]
+    assert not repo.list_orders()
+
+
+def test_import_refund_defaults_pending_and_credit_keeps_original_msi(preview):
+    dialog, repo, errors = preview
+    dialog.installment_payment.setChecked(True)
+    dialog.msi_first_due.setText('2026-11-05')
+    attach_pending_refund(dialog)
+    assert dialog.refund_editor.status.currentData() == 'PENDING'
+    assert dialog.refund_editor.destination.currentData() == dialog.instrument.currentData()
+    assert 'pendiente de recibir: $30.00 MXN' in dialog.msi_preview.text()
+    dialog.refund_editor.status.setCurrentIndex(dialog.refund_editor.status.findData('ACCREDITED'))
+    dialog.refund_editor.accredited_at.setText('2026-10-20')
+    assert 'Devolución acreditada: $30.00 MXN' in dialog.msi_preview.text()
+    dialog.save()
+    assert not errors
+    saved = repo.get_order(repo.list_orders()[0]['id'])
+    assert saved['product_refunds'][0]['status'] == 'ACCREDITED'
+    assert sum(i['principal_cents'] for i in saved['installments']) == 28000
 
 
 def test_preview_and_cancel_do_not_record_orders(preview):

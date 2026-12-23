@@ -185,6 +185,7 @@ def test_cards_home_history_and_preserved_personal_indicators(repository,tmp_pat
     errors=[]; monkeypatch.setattr(MainWindow,'_show_error',lambda _,message:errors.append(message))
     window=MainWindow(database=repo.database,test_mode=True)
     window.resize(1180,820); window.show(); window._show_page(4); app.processEvents()
+    window.dashboard_complete_toggle.setChecked(True)
     row=next(r for r in range(window.cards_table.rowCount()) if window.cards_table.item(r,12).text()=='card')
     window.cards_table.selectRow(row)
     window.card_panels['bank'][0].setChecked(True)

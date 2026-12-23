@@ -60,6 +60,80 @@ def test_purchase_without_discount_or_refund():
     assert draft['charged'] == draft['paid'] == 21000
 
 
+@pytest.mark.parametrize('label', ['Cupón de descuento', 'Descuento aplicado', 'Bonificación', 'Ahorro total'])
+def test_discount_label_variants(label):
+    draft = parse_receipt(receipt().replace('Descuento:', label + ':'))
+    assert validate(draft) == 21000
+    assert draft['discount'] == 2025
+    assert draft['paid'] == 18975
+
+
+def test_missing_discount_is_reconstructed_from_explicit_charge_and_net():
+    draft = parse_receipt(receipt(discount=None, charged='$189.75', refund='$30.00', paid='$159.75'))
+    assert validate(draft) == 21000
+    assert (draft['discount'], draft['charged'], draft['refund'], draft['paid']) == (2025, 18975, 3000, 15975)
+    assert draft['provenance']['discount'].startswith('calculado')
+
+
+def test_missing_discount_from_net_does_not_deduct_refund_twice():
+    draft = parse_receipt(receipt(discount=None, refund='$30.00', paid='$159.75'))
+    assert validate(draft) == 21000
+    assert (draft['discount'], draft['charged'], draft['paid']) == (2025, 18975, 15975)
+
+
+def test_wallet_pdf_separate_blocks_two_discounts_and_raised_cents(tmp_path):
+    fitz = pytest.importorskip('pymupdf')
+    path = tmp_path / 'synthetic-separated-summary.pdf'
+    with fitz.open() as document:
+        page = document.new_page()
+        for y, text in [(30, 'Comprobante de pago'), (55, '19/octubre/2026'),
+                        (85, 'Compraste producto a Comercio sintetico'),
+                        (150, 'Total pagado'), (200, 'Productos (2)'),
+                        (225, 'Descuentos'), (250, 'Descuento'),
+                        (275, 'Devolucion parcial'), (310, 'Total'),
+                        (350, 'Comprobante'), (370, 'SYNTHETIC-SEPARATED'),
+                        (410, 'Concepto'), (435, 'Articulo A'),
+                        (455, '$ 10.00 x 1 Unidad'), (490, 'Articulo B'),
+                        (510, '$ 20.00 x 2 Unidades'), (550, 'Usuario'),
+                        (570, 'Persona sintetica')]:
+            page.insert_text((30, y), text, fontsize=14)
+        amounts = [(130, '$ 40', '00'), (200, '$ 50', '00'),
+                   (225, '$ -2', '00'), (250, '$ -3', '00'),
+                   (275, '$ -5', '00'), (310, '$ 40', '00')]
+        # Emit cents first, as independent blocks, before their pesos and labels.
+        for y, pesos, cents in amounts:
+            x = 300 + fitz.get_text_length(pesos, fontsize=12)
+            page.insert_text((x + 1, y - 4), cents, fontsize=8)
+        for y, pesos, cents in amounts:
+            page.insert_text((300, y), pesos, fontsize=12)
+        document.save(path)
+    draft = read_receipt(path)
+    assert validate(draft) == 5000
+    assert len(draft['products']) == 2
+    assert (draft['discount'], draft['charged'], draft['refund'], draft['paid']) == (500, 4500, 500, 4000)
+    assert draft['review_fields'] == []
+    assert len(draft['source_amounts']['discount']) == 2
+
+
+@pytest.mark.parametrize('field,value,expected,difference', [
+    ('paid', 16975, 'Revisa el total pagado neto o la devolución:', '$10.00 MXN'),
+    ('charged', 19975, 'Revisa el cargo original o el descuento:', '$10.00 MXN'),
+])
+def test_mismatch_message_includes_current_values_and_exact_difference(field, value, expected, difference):
+    draft = parse_receipt(receipt(refund='$30.00', paid='$159.75', charged='$189.75'))
+    draft[field] = value
+    with pytest.raises(ValueError) as error:
+        validate(draft)
+    message = str(error.value)
+    assert 'Productos: $210.00 MXN' in message
+    assert 'Descuento: $20.25 MXN' in message
+    assert 'Devolución del PDF: $30.00 MXN' in message
+    assert expected in message
+    assert 'Diferencia: ' + difference in message
+    assert f'${value / 100:,.2f} MXN' in message
+    assert 'una devolución pendiente aún no reduce la deuda' in message
+
+
 @pytest.mark.parametrize('paid', ['$ 159.75', '$ 189.75'])
 def test_refund_distinguishes_original_charge_and_net(paid):
     draft = parse_receipt(receipt(refund='-$30.00', paid=paid, charged='$189.75'))

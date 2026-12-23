@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import json
+import re
+
 from dataclasses import dataclass
 from calendar import monthrange
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -44,6 +47,7 @@ from PySide6.QtWidgets import (
 from valenza.gui.cards_layout import CardExplanation
 from PySide6.QtCore import Qt, Signal, QSignalBlocker, QRegularExpression, QEvent, QSize, QDate
 from PySide6.QtGui import QRegularExpressionValidator, QPixmap, QIcon, QColor, QFont, QFontMetrics, QShortcut, QKeySequence
+from valenza.gui.home_style import page_banner
 from valenza.gui.warm_finance import (FinanceChart, HOME_STYLE, line_icon, MovementDelegate,
                                     apply_warm_surface, warm_section, FinancialSummary, financial_text_html,
                                     date_label, period_label, RecordedDateDelegate)
@@ -59,6 +63,7 @@ from valenza.gui.home_month_summary import home_month_summary, home_month_text
 from valenza.gui.bank_reconciliation import (difference_text, query_text, reported_text, breakdown_html,
     forecast_text, forecast_notice, scheduled_text, official_period_query, official_text, monthly_comparison_text, BALANCE_TYPES)
 
+from valenza.persistence.bank_periods import installment_cut
 from valenza.persistence.database import DATABASE_ERRORS, DatabaseSecurityError, LocalDatabase, SCHEMA_VERSION
 from valenza.persistence.repository import FinanceRepository
 
@@ -141,9 +146,9 @@ def person_statement_html(statement):
     return ''.join(parts)
 
 
-def write_family_pdf(statement, path, *, issued_at=None, repository=None):
+def write_family_pdf(statement, path, *, issued_at=None, repository=None, personal_as_of=None):
     from valenza.gui.family_pdf import write_report
-    return write_report(statement, path, issued_at=issued_at, repository=repository)
+    return write_report(statement, path, issued_at=issued_at, repository=repository,personal_as_of=personal_as_of)
 
 
 class MainWindow(QMainWindow):
@@ -214,6 +219,7 @@ class MainWindow(QMainWindow):
         sidebar_layout = QVBoxLayout(sidebar)
         sidebar_layout.setContentsMargins(0, 0, 0, 0)
         brand = QLabel('Valenza')
+        self.sidebar_brand = brand
         brand.setObjectName('valenzaSidebarLogo')
         brand_pixmap = QPixmap(str(Path(__file__).parent / 'assets' / 'logo_vertical.png'))
         if not brand_pixmap.isNull():
@@ -235,7 +241,10 @@ class MainWindow(QMainWindow):
         self.search_button.clicked.connect(self._open_search)
         sidebar_layout.addWidget(self.search_button)
         sidebar_layout.addWidget(navigation, 1)
-        navigation.setStyleSheet('QListWidget { background: #f6f0e7; border: none; border-radius: 10px; padding: 6px; } QListWidget::item { padding: 10px 3px; border-radius: 7px; color: #535b5d; } QListWidget::item:selected { background: #f0d5bc; color: #844625; }')
+        if self.repository:
+            from valenza.gui.quick_tasks import task_menu
+            sidebar_layout.addWidget(task_menu(self))
+        navigation.setStyleSheet('QListWidget { background: #f6f0e7; border: none; border-radius: 10px; padding: 6px; } QListWidget::item { padding: 10px 3px; border-radius: 7px; color: #535b5d; } QListWidget::item:hover {background:#f3e6d8;} QListWidget::item:selected { background: #f0d5bc; color: #844625; font-weight:600; }')
         navigation.setStyleSheet(navigation.styleSheet() + ' QListWidget:focus { border: 2px solid #9b583b; padding: 4px; } QListWidget::item:focus { border: 1px solid #9b583b; }')
         navigation.currentRowChanged.connect(self._show_page)
         QWidget.setTabOrder(self.search_button, navigation)
@@ -270,7 +279,7 @@ class MainWindow(QMainWindow):
         self.search_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
         self.search_shortcut.activated.connect(self._open_search)
         for combo in self.findChildren(QComboBox):
-            if combo not in (self.bank_query_type, self.bank_scope):
+            if combo not in (getattr(self,'bank_query_type',None), getattr(self,'bank_scope',None)):
                 combo.setMinimumContentsLength(10)
             combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         if self.repository is not None:
@@ -295,7 +304,7 @@ class MainWindow(QMainWindow):
             for table, column in ((self.cards_table, 0), (self.collection_items, 2)):
                 table.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
                 table.horizontalHeader().setMinimumSectionSize(75)
-            for table, name in ((self.orders_table, 'Pedidos: usa las flechas para consultar y Tab para ir a las acciones'),
+            for table, name in ((self.orders_table, 'Pedidos: pulsa Enter o selecciona un pedido para abrir su detalle y editarlo'),
                                 (self.collection_items, 'Deudas por persona'), (self.collection_history, 'Historial de abonos'),
                                 (self.cards_table, 'Tarjetas y cuentas'), (self.card_payment_history, 'Pagos bancarios registrados'),
                                 (self.people_table, 'Personas registradas'), (self.subscription_table, 'Suscripciones registradas')):
@@ -304,7 +313,7 @@ class MainWindow(QMainWindow):
             self.cards_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
             self.cards_table.setColumnWidth(1, 150)
             self.cards_table.horizontalHeaderItem(3).setText('Pagado al banco')
-            self.cards_table.horizontalHeaderItem(4).setText('Deuda total pendiente')
+            self.cards_table.horizontalHeaderItem(4).setText('Saldo bancario total')
             for table, columns in ((self.collection_items, (3, 4, 5)), (self.cards_table, (2, 3, 4))):
                 delegate = CompactMoneyDelegate(table)
                 for column in columns:
@@ -314,9 +323,9 @@ class MainWindow(QMainWindow):
             for column in (6, 8, 9, 10):
                 self.collection_items.setColumnHidden(column, True)
             self.collection_items.setToolTip('Selecciona una cuenta: origen, fecha y tipo se muestran en su detalle.')
-            self.cards_columns_toggle = QPushButton('Ver todas las columnas de tarjetas')
+            self.cards_columns_toggle = QPushButton('Ver importes bancarios')
             self.cards_columns_toggle.setCheckable(True)
-            self.cards_columns_toggle.toggled.connect(lambda visible: [self.cards_table.setColumnHidden(c, not visible) for c in list(range(5, 12)) + [13, 14, 15]])
+            self.cards_columns_toggle.toggled.connect(lambda visible: [self.cards_table.setColumnHidden(c, not visible) for c in list(range(2, 7)) + [13, 14, 15]])
             self.cards_summary_layout.insertWidget(1, self.cards_columns_toggle, alignment=Qt.AlignmentFlag.AlignLeft)
             self.cards_columns_toggle.toggled.emit(False)
             self.card_apply_payment.currentIndexChanged.connect(self._update_action_states)
@@ -423,24 +432,27 @@ class MainWindow(QMainWindow):
         apply_warm_surface(page, 'warmSubscriptions')
         layout = QVBoxLayout(page)
         title = QLabel('Suscripciones'); title.setObjectName('pageTitle')
-        header = QHBoxLayout(); header.addWidget(title); header.addStretch()
+        header = QHBoxLayout(); header.addWidget(page_banner(title, 'calendar'), 1)
         create = QPushButton('Nueva suscripción'); create.setObjectName('primaryAction')
+        self.new_subscription = create
         create.clicked.connect(lambda: self._edit_subscription())
         header.addWidget(create); layout.addLayout(header)
-        notice = QLabel('Próximos cobros estimados. Registra solo cargos reales; vincula los pedidos que ya existen.')
+        notice = QLabel('Selecciona un servicio para editarlo. Cuando te cobren, registra el cargo o vincula el pedido existente.')
         notice.setWordWrap(True)
         layout.addWidget(notice)
         self.subscription_summary = QLabel(); self.subscription_summary.setWordWrap(True)
-        summary, summary_body = warm_section('Previsión mensual · sin deuda bancaria')
+        summary, summary_body = warm_section('Próximos cargos estimados')
+        self.subscription_overview = summary
         summary_body.addWidget(self.subscription_summary); layout.addWidget(summary)
-        self.subscription_empty_card, empty_body = warm_section('Tu primer servicio, en orden')
-        self.subscription_empty = QLabel('Organiza el calendario y reparto de tus servicios. Una previsión no registra cargos reales.')
+        self.subscription_empty_card, empty_body = warm_section('Agrega un servicio recurrente')
+        self.subscription_empty = QLabel('Por ejemplo, una plataforma de películas. Indica cuánto cuesta, cuándo se cobra y quiénes lo comparten. El aviso mensual no genera deuda.')
         self.subscription_empty.setWordWrap(True); empty_body.addWidget(self.subscription_empty)
         first = QPushButton('Crear primera suscripción'); first.setObjectName('primaryAction')
         first.clicked.connect(lambda: self._edit_subscription())
         empty_body.addWidget(first, alignment=Qt.AlignmentFlag.AlignLeft)
         layout.addWidget(self.subscription_empty_card)
         detail, detail_body = warm_section('Suscripción seleccionada')
+        self.subscription_editor = detail
         actions = QGridLayout()
         self.subscription_actions = []
         for index, (text, callback) in enumerate((('Editar',lambda:self._edit_subscription(self._table_id(self.subscription_table,5))),
@@ -454,12 +466,12 @@ class MainWindow(QMainWindow):
             actions.addWidget(button,index//2,index%2, alignment=Qt.AlignmentFlag.AlignLeft)
             self.subscription_actions.append(button)
         self.subscription_table = QTableWidget(0,6)
-        self.subscription_table.setHorizontalHeaderLabels(['Servicio / cuenta','Próximo previsto','Mensual MXN','Estado','Reparto familiar MXN','ID'])
+        self.subscription_table.setHorizontalHeaderLabels(['Servicio / cuenta','Próximo cargo','Mensual','Estado','Parte familiar','ID'])
         self.subscription_table.setColumnHidden(5,True)
         self.subscription_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.subscription_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.subscription_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        self.subscription_table.horizontalHeader().setSectionResizeMode(0,QHeaderView.ResizeMode.ResizeToContents)
+        self.subscription_table.horizontalHeader().setSectionResizeMode(0,QHeaderView.ResizeMode.Stretch)
         self.subscription_table.setMaximumHeight(260)
         self.subscription_table.setAlternatingRowColors(True)
         self.subscription_table.setIconSize(QSize(24, 24))
@@ -499,7 +511,9 @@ class MainWindow(QMainWindow):
         active = [s for s in subscriptions if s['status'] == 'ACTIVE']
         family = sum(a['amount_cents'] + a['surcharge_cents'] for s in active for a in s['allocations'] if not a['is_owner'])
         next_due = min((s['next_due'] for s in active), default='Sin cargos previstos')
-        self.subscription_summary.setText(f"Gasto previsto: {format_money(sum(s['amount_cents'] for s in active))} · Activas: {len(active)}\nPróximo cargo previsto: {date_label(next_due)} · Familia prevista (incluye recargos): {format_money(family)}")
+        self.subscription_summary.setText(f"Gasto previsto: {format_money(sum(s['amount_cents'] for s in active))} · Activas: {len(active)}\nPróximo cargo previsto: {date_label(next_due)} · Parte familiar con recargos: {format_money(family)}")
+        self.new_subscription.setVisible(bool(subscriptions))
+        self.subscription_overview.setVisible(bool(subscriptions))
         self.subscription_empty.setVisible(not subscriptions)
         self.subscription_empty_card.setVisible(not subscriptions)
         self.subscription_table.setVisible(bool(subscriptions))
@@ -528,6 +542,7 @@ class MainWindow(QMainWindow):
     def _subscription_selection(self):
         identity = self._table_id(self.subscription_table,5)
         subscription = next((s for s in self.repository.list_subscriptions() if s['id']==identity),None)
+        self.subscription_editor.setVisible(bool(subscription))
         for index, button in enumerate(self.subscription_actions):
             button.setEnabled(bool(subscription and (index==4 or subscription['status'] != 'CANCELLED' and (index != 3 or subscription['status'] == 'ACTIVE'))))
         self.subscription_actions[1].setText('Reactivar' if subscription and subscription['status']=='PAUSED' else 'Pausar')
@@ -759,7 +774,7 @@ class MainWindow(QMainWindow):
         layout.setSpacing(8)
         title = QLabel("Tarjetas")
         title.setObjectName("pageTitle")
-        outer.addWidget(title)
+        outer.addWidget(page_banner(title, 'card'))
         notice = QLabel(
             "Los cargos de Pedidos usan el cargo real a tarjeta. Los abonos "
             "familiares no se consideran pagos a la institución. Las cuotas "
@@ -767,15 +782,44 @@ class MainWindow(QMainWindow):
         )
         notice.setWordWrap(True)
         notice.setToolTip(notice.text())
-        notice.setText('Cargos, pagos reales y mensualidades. Los abonos familiares no pagan al banco.')
+        notice.setText('Cuando todos pagan su parte, el mes queda pagado. El registro bancario es opcional.')
         outer.addWidget(notice)
 
         self.card_panels = {}
+        shortcuts = FlowLayout()
+        for caption, kind in [('Agregar tarjeta', 'new'), ('Fechas de corte y pago', 'dates')]:
+            button = QPushButton(caption)
+            if kind == 'new':
+                button.setObjectName('primaryAction')
+            button.setIcon(line_icon('card' if kind == 'new' else 'calendar', '#fffefa' if kind == 'new' else '#b86642'))
+            button.clicked.connect(lambda _, key=kind: self._open_card_setup(key))
+            shortcuts.addWidget(button)
+        layout.addLayout(shortcuts)
+        from valenza.gui.bank_month_view import BankMonthView
+        self.cards_month_bank=BankMonthView()
+        self.cards_month_bank.changed.connect(lambda:self.data_changed.emit('cards'))
+        self.cards_month_bank.query_requested.connect(self._go_monthly_bank_query)
+        layout.addWidget(self.cards_month_bank)
+        from valenza.gui.personal_payment_view import PersonalPaymentView
+        self.cards_bank_payments = PersonalPaymentView()
+        self.cards_bank_payments.pdf.clicked.connect(self._export_personal_payment_pdf)
+        personal_toggle = QPushButton('Ver mi parte y descargar mi PDF')
+        personal_toggle.setCheckable(True)
+        personal_toggle.toggled.connect(self.cards_bank_payments.setVisible)
+        self.cards_bank_payments.hide()
+        layout.addWidget(personal_toggle)
+        layout.addWidget(self.cards_bank_payments)
         self.card_summary_cards = [self._make_card(label, '—') for label in
-            ('Deuda total seleccionada', 'Correspondiente al mes · previsto', 'Meses futuros · previstos')]
+            ('Banco · todos los meses', 'Banco · cargos del corte', 'Banco · meses futuros')]
         self.card_indicators = QGridLayout()
         for index, card in enumerate(self.card_summary_cards):
             self.card_indicators.addWidget(card, 0, index)
+        bank_toggle = QPushButton('Ver saldos bancarios de todos los meses')
+        bank_toggle.setCheckable(True)
+        layout.addWidget(bank_toggle)
+        for indicator in self.card_summary_cards:
+            indicator.hide()
+            bank_toggle.toggled.connect(indicator.setVisible)
         layout.addLayout(self.card_indicators)
         summary_frame, self.cards_summary_layout = warm_section('Tarjetas y cuentas')
         layout.addWidget(summary_frame)
@@ -783,11 +827,12 @@ class MainWindow(QMainWindow):
         notice.setText('Importes en MXN. ' + notice.text())
         self.cards_table.setObjectName("cardsTable")
         self.cards_table.setHorizontalHeaderLabels(
-            ["Tarjeta", "Institución", "Cargado", "Pagado", "Por liquidar",
-             "Programado en el periodo", "Meses futuros previstos", "Corte", "Límite", "Próximo corte",
+            ["Tarjeta", "Institución", "Cargos del banco", "Pagos al banco", "Saldo bancario",
+             "Programado en el periodo", "Meses futuros previstos", "Próximo corte", "Fecha límite", "Próximo corte",
              "Vencimiento", "Estado", "ID", "Último saldo banco", "Consultado", "Diferencia histórica"]
         )
-        self.cards_table.setColumnHidden(12, True)
+        for column in (9, 10, 12):
+            self.cards_table.setColumnHidden(column, True)
         self.cards_table.setMinimumHeight(0)
         self.cards_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.cards_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
@@ -817,7 +862,11 @@ class MainWindow(QMainWindow):
         bank_body.addWidget(self.bank_nu_help)
         bank_form = self._cards_compact_form()
         self.bank_period_picker = self._make_period_picker()
-        bank_form.addRow(QLabel('Periodo de vencimiento'), self.bank_period_picker)
+        month_line = QHBoxLayout()
+        month_line.addWidget(QLabel('Mes de corte'))
+        month_line.addWidget(self.bank_period_picker)
+        month_line.addStretch()
+        layout.insertLayout(layout.indexOf(self.cards_month_bank), month_line)
         bank_note = CardExplanation('Elige el mismo periodo que muestra tu banco. El calendario de Valenza es una previsión, no un estado de cuenta confirmado.')
         bank_note.setWordWrap(True)
         bank_form.addRow(bank_note)
@@ -936,7 +985,7 @@ class MainWindow(QMainWindow):
         for label in bank_panel.findChildren(QLabel):
             label.setSizePolicy(QSizePolicy.Policy.Preferred,QSizePolicy.Policy.Minimum)
 
-        payments_body = self._cards_panel(layout, 'payments', 'Pagos reales e historial', 'Dinero pagado a la tarjeta. Independiente de los abonos familiares.')
+        payments_body = self._cards_panel(layout, 'payments', 'Historial y pagos manuales', 'Opcional. Aquí se anotan transferencias al banco. Para marcar lo que pagó cada persona usa Cobros.')
         form = QGridLayout()
         self.card_institution = QComboBox()
         self.card_institution.currentIndexChanged.connect(self._refresh_card_instruments)
@@ -956,7 +1005,7 @@ class MainWindow(QMainWindow):
         form.addWidget(self.card_payment_date, 3, 1)
         form.addWidget(QLabel("Referencia"), 4, 0)
         form.addWidget(self.card_payment_reference, 4, 1)
-        self.record_card_button = QPushButton("Registrar pago a tarjeta")
+        self.record_card_button = QPushButton("Agregar pago manual")
         self.record_card_button.clicked.connect(self._record_card_payment)
         form.addWidget(self.record_card_button, 5, 1)
         payments_body.addLayout(form)
@@ -1012,27 +1061,36 @@ class MainWindow(QMainWindow):
 
         admin_body = self._cards_panel(layout, 'admin', 'Administraci\u00f3n bancaria', 'Fechas, instituciones y cuentas; conserva sus relaciones e historial.')
         calendar = QGridLayout()
-        self.card_calendar_effective = QLineEdit(date.today().isoformat())
-        self.card_closing_day = QLineEdit()
-        self.card_closing_day.setPlaceholderText("Día 1-31")
-        self.card_due_day = QLineEdit()
-        self.card_due_day.setPlaceholderText("Día 1-31")
-        calendar.addWidget(QLabel("Vigente desde"), 0, 0)
+        self.card_calendar_effective = QDateEdit(QDate.currentDate())
+        self.card_closing_day = QDateEdit(QDate.currentDate())
+        self.card_due_day = QDateEdit(QDate.currentDate().addMonths(1))
+        for field in (self.card_calendar_effective,self.card_closing_day,self.card_due_day):
+            field.setCalendarPopup(True)
+            field.setDisplayFormat('dd/MM/yyyy')
+        calendar.addWidget(QLabel("Estas fechas aplican desde"), 0, 0)
         calendar.addWidget(self.card_calendar_effective, 0, 1)
-        calendar.addWidget(QLabel("Día de corte"), 1, 0)
+        calendar.addWidget(QLabel("Fecha de corte (DD/MM/AAAA)"), 1, 0)
         calendar.addWidget(self.card_closing_day, 1, 1)
-        calendar.addWidget(QLabel("Día límite"), 1, 2)
+        calendar.addWidget(QLabel("Fecha límite de pago (DD/MM/AAAA)"), 1, 2)
         calendar.addWidget(self.card_due_day, 1, 3)
         calendar_button = QPushButton("Guardar fechas")
         calendar_button.clicked.connect(self._save_card_calendar)
         calendar.addWidget(calendar_button, 2, 2, 1, 2)
-        calendar_note = QLabel('Fechas de la tarjeta seleccionada en la tabla superior.')
+        calendar_note = QLabel('Copia el corte y la fecha límite del mismo estado de cuenta. '
+            'Ejemplo con corte el 20 de octubre y límite el 10 de noviembre. '
+            'Una compra del 21 de octubre entra en noviembre. Se conservan las fechas de las cuotas ya registradas.')
         calendar_note.setWordWrap(True)
+        for row,column in ((0,0),(1,0),(1,2)):
+            calendar.itemAtPosition(row,column).widget().setWordWrap(True)
         calendar.addWidget(calendar_note, 3, 0, 1, 4)
         self.card_calendar_layout = calendar
         self.card_calendar_tail = (calendar.itemAtPosition(1, 2).widget(), self.card_due_day,
                                    calendar_button, calendar_note)
-        self._add_advanced_section(admin_body, "Fechas de corte y pago", calendar)
+        self.calendar_selection = QLabel()
+        self.calendar_selection.setWordWrap(True)
+        self.calendar_selection.setTextFormat(Qt.TextFormat.PlainText)
+        admin_body.addWidget(self.calendar_selection)
+        self.card_dates_toggle = self._add_advanced_section(admin_body, "Fechas de corte y pago", calendar)
 
         administration = QGridLayout()
         self.admin_institution = QComboBox()
@@ -1093,7 +1151,7 @@ class MainWindow(QMainWindow):
             button.setText(text)
         # Establish QWidget ownership before moving controls into nested layouts.
         # With an unattached grid, Qt can retain stale native layout items.
-        self._add_advanced_section(admin_body, "Administrar instituciones y tarjetas", administration)
+        self.card_admin_toggle = self._add_advanced_section(admin_body, "Administrar instituciones y tarjetas", administration)
         for row, buttons in ((2, (add_institution_button, edit_institution_button, toggle_institution_button)),
                              (9, (add_card_button, edit_card_button, toggle_card_button))):
             actions = QWidget()
@@ -1124,6 +1182,8 @@ class MainWindow(QMainWindow):
         self.card_period_notice = QLabel()
         self.card_period_notice.setWordWrap(True)
         self.card_period_notice.setObjectName('secondaryText')
+        self.card_period_notice.hide()
+        bank_toggle.toggled.connect(self.card_period_notice.setVisible)
         self.cards_summary_layout.insertWidget(self.cards_summary_layout.indexOf(self.card_detail_toggle), self.card_period_notice)
         for grid in (form, application_form, payment_actions, calendar, administration):
             for index in range(grid.count()):
@@ -1230,7 +1290,7 @@ class MainWindow(QMainWindow):
         return form
 
     @staticmethod
-    def _add_advanced_section(layout: QVBoxLayout, label: str, content_layout) -> None:
+    def _add_advanced_section(layout: QVBoxLayout, label: str, content_layout) -> QPushButton:
         toggle = QPushButton(label)
         toggle.setCheckable(True)
         content = QWidget()
@@ -1240,6 +1300,29 @@ class MainWindow(QMainWindow):
         toggle.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         layout.addWidget(toggle, 0, Qt.AlignmentFlag.AlignLeft)
         layout.addWidget(content)
+        return toggle
+
+    def _open_card_setup(self, kind):
+        from PySide6.QtCore import QTimer
+        self._show_page(self.PAGES.index('Tarjetas'))
+        dates = kind == 'dates'
+        if dates and not self._selected_card_id():
+            if self.cards_table.rowCount() == 1:
+                self.cards_table.selectRow(0)
+            else:
+                self.cards_scroll.ensureWidgetVisible(self.cards_table)
+                self._show_information('Elige una tarjeta en la lista y abre «Fechas de corte y pago».' if self.cards_table.rowCount()
+                                       else 'Primero agrega una tarjeta para indicar sus fechas.')
+                return
+        self.card_panels['admin'][0].setChecked(True)
+        toggle = self.card_dates_toggle if dates else self.card_admin_toggle
+        toggle.setChecked(True)
+        if not dates and self._selected_card_id():
+            self._prepare_new_account()
+        field = self.card_calendar_effective if dates else (
+            self.admin_card_name if self.admin_institution.count() else self.admin_institution_name)
+        field.setFocus()
+        QTimer.singleShot(0, lambda: self.cards_scroll.ensureWidgetVisible(toggle, 0, 70))
 
     def _load_card_catalogs(self) -> None:
         self.card_institution.clear()
@@ -1262,7 +1345,7 @@ class MainWindow(QMainWindow):
         picker = QDateEdit()
         picker.setDisplayFormat('MM/yyyy')
         picker.setCalendarPopup(True)
-        picker.setAccessibleName('Periodo de vencimiento del calendario')
+        picker.setAccessibleName('Periodo de corte del calendario')
         today = self._forecast_date()
         picker.setDate(QDate(today.year, today.month, 1))
         picker.dateChanged.connect(self._change_forecast_period)
@@ -1276,6 +1359,9 @@ class MainWindow(QMainWindow):
                 with QSignalBlocker(picker):
                     picker.setDate(QDate(value.year(), value.month(), 1))
         if hasattr(self, 'pages'):
+            panel = getattr(self, 'person_receipt_panel', None)
+            if panel and panel.selected_period().strftime('%Y-%m') != self._forecast_period:
+                panel.period.setDate(QDate(value.year(), value.month(), 1))
             self._refresh_cards()
             self._refresh_dashboard()
 
@@ -1329,6 +1415,41 @@ class MainWindow(QMainWindow):
         if hasattr(self, 'card_application_form'):
             self._fit_card_tables()
 
+    def _go_monthly_bank_query(self,instrument_id):
+        self._show_page(self.PAGES.index('Tarjetas'))
+        for row in range(self.cards_table.rowCount()):
+            if self.cards_table.item(row,12).text()==instrument_id:
+                self.cards_table.selectRow(row);break
+        self.card_panels['bank'][0].setChecked(True)
+        self.bank_query_type.setCurrentIndex(self.bank_query_type.findData('NO_INTEREST'))
+        self.cards_scroll.ensureWidgetVisible(self.bank_query_amount)
+        self.bank_query_amount.setFocus()
+
+    def _settle_dashboard_month(self, instrument_id):
+        if self.repository is None:
+            return
+        period = self._forecast_date()
+        row = next((item for item in self.dashboard_bank_payments.data['rows']
+                    if instrument_id in item['members']), None)
+        if row is None:
+            self._show_error('No se encontró la tarjeta seleccionada en el resumen de Inicio.')
+            return
+        from valenza.gui.month_settlement import month_balance
+        balance = month_balance(self.dashboard_bank_payments.entries, row['members'])
+        if not balance.action(row['members']).enabled:
+            return
+        from uuid import uuid4
+        try:
+            result = self.repository.record_bank_month_settlement(
+                settlement_id=str(uuid4()), instrument_id=instrument_id,
+                period=period.strftime('%Y-%m'), bank_amount_cents=0, expected_people_cents=balance.pending,
+                paid_at=date.today().isoformat())
+        except (ValueError, *DATABASE_ERRORS) as error:
+            self._show_error(self._safe_error(error))
+            return
+        self.data_changed.emit('all')
+        self._show_information(f"{row['alias']} · {period:%m/%Y} saldado. No necesitas registrar otro pago en Tarjetas.")
+
     def _record_bank_query(self):
         instrument_id = self._selected_card_id()
         try:
@@ -1368,6 +1489,8 @@ class MainWindow(QMainWindow):
     def _refresh_cards(self) -> None:
         if not hasattr(self, "cards_table"):
             return
+        self.cards_bank_payments.refresh(self.repository,self._forecast_date())
+        self.cards_month_bank.refresh(self.repository,self._forecast_date())
         selected_id = self._selected_card_id()
         blocker = QSignalBlocker(self.cards_table)
         self.cards_table.setRowCount(0)
@@ -1388,8 +1511,8 @@ class MainWindow(QMainWindow):
                 format_money(int(card["remaining_cents"])),
                 scheduled_text(period,format_money),
                 format_money(period['future_cents']),
-                card["closing_day"] or "Pendiente",
-                card["due_day"] or "Pendiente",
+                date_label(card["next_cut"]) if card["next_cut"] else "Pendiente",
+                date_label(card["next_due"]) if card["next_due"] else "Pendiente",
                 card["next_cut"] or "Pendiente de confirmar",
                 card["next_due"] or "Pendiente de confirmar",
                 "Activa" if card["active"] else "Inactiva",
@@ -1423,6 +1546,9 @@ class MainWindow(QMainWindow):
 
     def _select_card(self) -> None:
         instrument_id = self._selected_card_id()
+        selected = self.cards_table.selectionModel().selectedRows(0)
+        self.calendar_selection.setText('Tarjeta seleccionada · ' + selected[0].data()
+            if selected else 'Para cambiar fechas, elige una tarjeta en la lista.')
         self.admin_card_type.setEnabled(instrument_id is None)
         selection_changed = getattr(self, '_bank_query_selection', None) != instrument_id
         if selection_changed:
@@ -1433,6 +1559,21 @@ class MainWindow(QMainWindow):
             self.bank_query_amount.clear()
             self.bank_query_date.setText(datetime.now().astimezone().isoformat(timespec='seconds'))
         self._bank_query_selection = instrument_id
+        if selection_changed:
+            card = next((c for c in self.repository.list_card_summaries(include_inactive=True)
+                         if c['instrument_id']==instrument_id),None)
+            if card:
+                saved_calendar = self.repository.database.connection.execute(
+                    "SELECT a.new_value FROM audit_event a JOIN instrument_calendar c ON c.id=a.entity_id "
+                    "WHERE c.instrument_id=? AND c.effective_to IS NULL AND a.action='INSTRUMENT_CALENDAR_SAVED' "
+                    "ORDER BY a.rowid DESC LIMIT 1",(instrument_id,)).fetchone()
+                saved_dates=json.loads(saved_calendar[0]) if saved_calendar else {}
+                card=dict(card,next_cut=saved_dates.get('closing_date') or card['next_cut'],
+                          next_due=saved_dates.get('due_date') or card['next_due'])
+                for field,key in ((self.card_closing_day,'next_cut'),(self.card_due_day,'next_due'),
+                                  (self.card_calendar_effective,'effective_from')):
+                    value=QDate.fromString(str(card.get(key) or ''),'yyyy-MM-dd')
+                    field.setDate(value if value.isValid() else QDate.currentDate().addMonths(1) if key=='next_due' else QDate.currentDate())
         accounts = self.repository.list_bank_comparisons(as_of=self._forecast_date())
         comparison = next((item for item in accounts if instrument_id in item['members']), None)
         self.bank_query_save.setEnabled(comparison is not None)
@@ -1519,11 +1660,11 @@ class MainWindow(QMainWindow):
             widget.findChild(QLabel, 'summaryAmount').setText(format_money(period[field]))
             widget.setToolTip(forecast_text(period, format_money))
         self.card_summary_cards[1].findChild(QLabel,'summaryAmount').setText(scheduled_text(period,format_money))
-        self.card_summary_cards[1].layout().itemAt(0).widget().setText(f"{period_label(period['period'])} · antes de pagos")
-        self.card_period_notice.setText(forecast_notice(period))
+        self.card_summary_cards[1].layout().itemAt(0).widget().setText(f"Banco · {period_label(period['period'])} antes de pagos")
+        self.card_period_notice.setText('Registro bancario · ' + forecast_notice(period))
         self.card_period_notice.setToolTip('\n'.join(period['warnings']))
         self.card_summary_cards[0].layout().itemAt(0).widget().setText(
-            'Saldo registrado seleccionado' if summary['instrument_type'] in ('WALLET_BALANCE', 'OTHER') else 'Deuda total (incluye futuras)')
+            'Saldo registrado seleccionado' if summary['instrument_type'] in ('WALLET_BALANCE', 'OTHER') else 'Banco · todos los meses')
         details = [
             (f"Saldo de billetera registrado: {format_money(int(summary['wallet_balance_cents']))}"
              if summary['instrument_type'] == 'WALLET_BALANCE' else
@@ -1594,6 +1735,8 @@ class MainWindow(QMainWindow):
                 int(payment["amount_cents"]) - applied
                 if payment["payment_status"] == "ACTIVE" else 0
             )
+            from valenza.persistence.bank_allocations import payment_used
+            available=max(0,payment['amount_cents']-payment_used(self.repository,payment['id'])) if payment['payment_status']=='ACTIVE' else 0
             row = self.card_payment_history.rowCount()
             self.card_payment_history.insertRow(row)
             values = (
@@ -1717,13 +1860,14 @@ class MainWindow(QMainWindow):
         self._show_information("Pago aplicado a la cuota.")
 
     def _record_card_payment(self) -> None:
+        payment_id = str(uuid4())
         try:
             instrument_id = self.card_instrument.currentData()
             if instrument_id is None:
                 raise ValueError("Selecciona una tarjeta.")
             amount = self._parse_mxn_to_cents(self.card_payment_amount.text())
             self.repository.record_institution_payment(
-                payment_id=str(uuid4()),
+                payment_id=payment_id,
                 instrument_id=str(instrument_id),
                 paid_at=self.card_payment_date.text().strip(),
                 amount_cents=amount,
@@ -1735,7 +1879,22 @@ class MainWindow(QMainWindow):
         self.card_payment_amount.clear()
         self.card_payment_reference.clear()
         self.data_changed.emit("cards")
-        self._show_information("El pago a la tarjeta quedó registrado.")
+        self._refresh_cards()
+        row = next(
+            (item for item in self.cards_month_bank.data["rows"]
+             if str(instrument_id) in item["members"]),
+            None,
+        )
+        if row is not None:
+            from valenza.gui.bank_month_view import BankAllocationDialog
+            dialog = BankAllocationDialog(self.cards_month_bank, row)
+            self._payment_allocation_dialog = dialog
+            dialog.finished.connect(self._refresh_cards)
+            dialog.show()
+        else:
+            self._show_information(
+                'Pago registrado. No hay cargos disponibles para asignarlo todavía.'
+            )
 
     def _save_card_calendar(self) -> None:
         try:
@@ -1745,15 +1904,17 @@ class MainWindow(QMainWindow):
             self.repository.save_instrument_calendar(
                 calendar_id=str(uuid4()),
                 instrument_id=str(instrument_id),
-                effective_from=self.card_calendar_effective.text().strip(),
-                closing_day=self._parse_day(self.card_closing_day.text()),
-                due_day=self._parse_day(self.card_due_day.text()),
+                effective_from=self.card_calendar_effective.date().toString('yyyy-MM-dd'),
+                closing_day=self.card_closing_day.date().day(),
+                due_day=self.card_due_day.date().day(),
+                closing_date=self.card_closing_day.date().toString('yyyy-MM-dd'),
+                due_date=self.card_due_day.date().toString('yyyy-MM-dd'),
             )
         except (ValueError, *DATABASE_ERRORS) as error:
             self._show_error(self._safe_error(error))
             return
         self.data_changed.emit("cards")
-        self._show_information("Las fechas de corte y límite quedaron guardadas.")
+        self._show_information('Fechas guardadas. Elige el mes del corte en Inicio o Cobros para ver sus compras.')
 
     @staticmethod
     def _parse_day(value: str) -> int:
@@ -1809,13 +1970,17 @@ class MainWindow(QMainWindow):
             name = self.admin_institution_name.text().strip()
             if not name:
                 raise ValueError("Escribe el nombre de la institución.")
-            self.repository.add_institution(str(uuid4()), name)
+            identity = str(uuid4())
+            self.repository.add_institution(identity, name)
         except (ValueError, *DATABASE_ERRORS) as error:
             self._show_error(self._safe_error(error))
             return
         self.admin_institution_name.clear()
         self.data_changed.emit("cards")
-        self._show_information("La institución quedó registrada.")
+        for combo in (self.admin_institution, self.admin_card_institution):
+            combo.setCurrentIndex(combo.findData(identity))
+        self.admin_card_name.setFocus()
+        self._show_information("Institución guardada. Escribe el nombre de tu tarjeta y pulsa «Agregar cuenta».")
 
     def _edit_institution(self) -> None:
         institution_id = self.admin_institution.currentData()
@@ -1865,8 +2030,9 @@ class MainWindow(QMainWindow):
             institution_id = self.admin_card_institution.currentData()
             if institution_id is None:
                 raise ValueError("Primero registra o selecciona una institución.")
+            identity = str(uuid4())
             self.repository.add_instrument(
-                str(uuid4()),
+                identity,
                 str(institution_id),
                 self.admin_card_name.text(),
                 str(self.admin_card_type.currentData()),
@@ -1878,9 +2044,13 @@ class MainWindow(QMainWindow):
             return
         self.admin_card_name.clear()
         self.data_changed.emit("cards")
-        self._show_information("La tarjeta quedó registrada.")
-        self.admin_card_last_four.clear()
-        self.admin_card_description.clear()
+        self._search_select(self.cards_table, 12, identity)
+        if self.admin_card_type.currentData() in ('CREDIT_CARD', 'CREDIT_LINE'):
+            self.card_dates_toggle.setChecked(True)
+            self.cards_scroll.ensureWidgetVisible(self.card_dates_toggle)
+            self._show_information('Tarjeta guardada. Indica ahora el corte y la fecha límite del mismo estado de cuenta.')
+        else:
+            self._show_information('Cuenta guardada.')
 
     def _edit_instrument(self) -> None:
         instrument = self._selected_admin_instrument()
@@ -1929,7 +2099,7 @@ class MainWindow(QMainWindow):
         outer.setSpacing(8)
         title = QLabel("Cobros")
         title.setObjectName("pageTitle")
-        outer.addWidget(title)
+        outer.addWidget(page_banner(title, 'people'))
         notice = QLabel(
             "Mi parte registra mis abonos personales; Cobros familiares registra "
             "lo recibido de otras personas. Ningún abono crea un pago bancario. "
@@ -1939,14 +2109,16 @@ class MainWindow(QMainWindow):
         outer.addWidget(notice)
         self.collection_totals = QLabel()
         notice.setToolTip(notice.text())
-        notice.setText('Importes en MXN. Un abono familiar no paga al banco.')
+        notice.setText('Si pagó todo el mes, pulsa «Marcar pagado». Para un abono parcial, abre «Ver detalle».')
+        notice.setToolTip(notice.text())
         self.collection_totals.setWordWrap(True)
         self.collection_totals.setObjectName('secondaryText')
-        self.collection_personal_card = self._make_card('Mi parte pendiente', '$0.00 MXN')
-        self.collection_family_card = self._make_card('Cobros familiares pendientes', '$0.00 MXN')
-        summary = QHBoxLayout()
-        summary.addWidget(self.collection_personal_card)
-        summary.addWidget(self.collection_family_card)
+        self.collection_personal_card = self._make_card('Mi parte pendiente · global', '$0.00 MXN')
+        self.collection_family_card = self._make_card('Cobros familiares pendientes · global', '$0.00 MXN')
+        summary = QGridLayout()
+        self.collection_summary_grid = summary
+        summary.addWidget(self.collection_personal_card, 0, 0)
+        summary.addWidget(self.collection_family_card, 0, 1)
         outer.addLayout(summary)
         outer.addWidget(self.collection_totals)
         self.collection_filter = QComboBox()
@@ -1956,14 +2128,20 @@ class MainWindow(QMainWindow):
         self.collection_filter.addItem("Cobros familiares", "FAMILY")
         self.collection_filter.addItem("Históricos por revisar", "UNKNOWN")
         self.collection_filter.currentIndexChanged.connect(self._filter_collections)
+        self.collection_card_filter = QComboBox()
+        self.collection_card_filter.setAccessibleName('Tarjeta de origen en Cobros')
+        self.collection_card_filter.addItem('Todas las tarjetas', None)
+        self.collection_card_filter.currentIndexChanged.connect(self._refresh_collection_items)
         self.family_pdf_button = QPushButton('PDF de la persona')
         self.family_pdf_button.setToolTip('Exportar el estado de cuenta de la persona seleccionada')
         self.family_pdf_button.clicked.connect(self._export_family_pdf)
-        filters = QHBoxLayout()
+        filters = FlowLayout()
         filters.addWidget(QLabel('Participación'))
-        filters.addWidget(self.collection_filter, 1)
+        filters.addWidget(self.collection_filter)
+        filters.addWidget(self.collection_card_filter)
         filters.addWidget(self.family_pdf_button)
         outer.addLayout(filters)
+
         footer_layout = outer
         self.collections_scroll = WarmScrollArea()
         self.collections_scroll.setWidgetResizable(True)
@@ -1977,25 +2155,51 @@ class MainWindow(QMainWindow):
         footer_layout.removeItem(summary)
         footer_layout.removeWidget(self.collection_totals)
         footer_layout.removeItem(filters)
-        outer.addLayout(summary)
-        outer.addWidget(self.collection_totals)
-        outer.addLayout(filters)
         self.collections_scroll.setWidget(collections_content)
         footer_layout.addWidget(self.collections_scroll, 1)
         self.collections_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.collections_scroll.viewport().installEventFilter(self)
         from valenza.gui.person_receipts import PersonReceiptPanel
         self.person_receipt_panel = PersonReceiptPanel(self.repository, lambda: self.data_changed.emit('collections'))
+        self.person_receipt_panel.period.dateChanged.connect(
+            lambda value: self._change_forecast_period(value)
+            if value.toString('yyyy-MM') != self._forecast_date().strftime('%Y-%m') else None)
+        self.person_receipt_panel.history_requested.connect(self._open_person_history)
         outer.addWidget(self.person_receipt_panel)
+        list_layout = outer
+        self.collection_archive_toggle = QPushButton('Ver cuentas de todos los meses y otros ingresos')
+        self.collection_archive_toggle.setCheckable(True)
+        list_layout.addWidget(self.collection_archive_toggle)
+        other_accounts = QWidget()
+        self.collection_archive = other_accounts
+        list_layout.addWidget(other_accounts)
+        other_accounts.hide()
+        self.collection_archive_toggle.toggled.connect(other_accounts.setVisible)
+        self.collection_archive_toggle.toggled.connect(lambda expanded:
+            self.collection_archive_toggle.setText('Ocultar cuentas de todos los meses' if expanded else
+                                                   'Ver cuentas de todos los meses y otros ingresos'))
+        outer = QVBoxLayout(other_accounts)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self.person_receipt_panel.detail_toggled.connect(self.collection_archive_toggle.setHidden)
+        self.person_receipt_panel.detail_toggled.connect(
+            lambda opened: other_accounts.setVisible(not opened and self.collection_archive_toggle.isChecked()))
+        self.person_receipt_panel.pdf_requested.connect(self._export_family_pdf)
+        self.person_receipt_panel.detail_toggled.connect(notice.setHidden)
+        self.person_receipt_panel.detail_toggled.connect(
+            lambda opened: self.collections_scroll.verticalScrollBar().setValue(0))
+        outer.addLayout(summary)
+        outer.addWidget(self.collection_totals)
+        outer.addLayout(filters)
         debts, debts_body = warm_section('Deudas · selecciona un movimiento')
         outer.addWidget(debts)
 
-        self.collection_items = QTableWidget(0, 14)
+        self.collection_items = QTableWidget(0, 17)
         self.collection_items.setObjectName("collectionItemsTable")
         self.collection_items.setHorizontalHeaderLabels(
             ["Persona", "ID persona", "Comercio", "Parte asignada", "Abonado",
              "Deuda total pendiente", "Estado", "ID cuenta", "Origen", "Fecha de origen", "Tipo",
-             "Este mes", "Meses futuros", "Meses anteriores pendientes"]
+             "MSI del mes / normal acumulado", "Meses futuros", "Meses anteriores pendientes",
+             "Tarjeta", "Modalidad", "Pendiente sin vencimiento distribuido"]
         )
         self.collection_items.setSelectionBehavior(
             QTableWidget.SelectionBehavior.SelectRows
@@ -2013,6 +2217,8 @@ class MainWindow(QMainWindow):
         self.collection_items.horizontalHeader().setStretchLastSection(True)
         self.collection_items.setColumnHidden(7, True)
         self.collection_items.setColumnHidden(1, True)
+        self.collection_items.setColumnHidden(14, True)
+        self.collection_items.setColumnHidden(15, True)
         self.collection_items.itemSelectionChanged.connect(
             self._select_collection_item
         )
@@ -2131,14 +2337,22 @@ class MainWindow(QMainWindow):
         self.other_operations.setVisible(False)
         operations_body.addWidget(self.other_operations)
 
+        outer = list_layout
         self.collection_history_toggle = QPushButton("Ver historial")
         self.collection_history_toggle.setCheckable(True)
         self.collection_history_toggle.toggled.connect(
             self._toggle_collection_history
         )
         history, history_body = warm_section('Historial de abonos')
+        self.collection_history_section = history
+        self.person_receipt_panel.detail_toggled.connect(history.setHidden)
         outer.addWidget(history)
         history_body.addWidget(self.collection_history_toggle)
+        self.history_person = QComboBox()
+        self.history_person.setAccessibleName('Persona del historial de abonos')
+        self.history_person.currentIndexChanged.connect(self._render_collection_history)
+        history_body.addWidget(self.history_person)
+        self.history_person.hide()
         self.collection_integrity_warning = QLabel()
         self.collection_integrity_warning.setWordWrap(True)
         self.collection_integrity_warning.setAccessibleName('Aviso de consistencia de abonos')
@@ -2192,6 +2406,13 @@ class MainWindow(QMainWindow):
         self._fill_combo(self.extra_person, [(str(p["name"]), str(p["id"])) for p in people])
         self._refresh_collection_items()
         self._collection_history_rows = self.repository.list_receipt_history()
+        with QSignalBlocker(self.history_person):
+            selected = self.history_person.currentData()
+            self.history_person.clear()
+            self.history_person.addItem('Todas las personas', None)
+            for person in self.repository.list_people():
+                self.history_person.addItem(person['name'], person['id'])
+            self.history_person.setCurrentIndex(max(0, self.history_person.findData(selected)))
         issues = self.repository.receipt_inconsistencies()
         self.collection_integrity_warning.setText(
             f'{len(issues)} aplicación(es) de abonos anulados detectada(s). '
@@ -2202,11 +2423,26 @@ class MainWindow(QMainWindow):
         self.collection_integrity_warning.setVisible(bool(issues))
         self._render_collection_history()
 
+    def _scroll_to_collection(self, widget):
+        from PySide6.QtCore import QTimer
+        QTimer.singleShot(0, self.collections_scroll, lambda: self.collections_scroll.ensureWidgetVisible(widget))
+
+    def _open_person_history(self, user):
+        self.collection_history_section.show()
+        self.collection_filter.setCurrentIndex(0)
+        self.history_person.setCurrentIndex(self.history_person.findData(user))
+        self.collection_history_toggle.setChecked(True)
+        self._render_collection_history()
+        self.history_person.setFocus()
+        self._scroll_to_collection(self.collection_history)
+
     def _render_collection_history(self) -> None:
         selected_id = self._table_id(self.collection_history, 6)
         blocker = QSignalBlocker(self.collection_history)
         role = self.collection_filter.currentData()
         rows = [r for r in self._collection_history_rows if role == "ALL" or r["payment_kind"] == role]
+        if self.collection_history_toggle.isChecked() and self.history_person.currentData():
+            rows = [r for r in rows if r['user_id'] == self.history_person.currentData()]
         grouped = {}
         for entry in rows:
             if self.repository.is_global_receipt(entry['id']):
@@ -2354,6 +2590,7 @@ class MainWindow(QMainWindow):
                 received_at=edited_date,
                 amount_cents=amount,
                 reference=dialog.reference.text().strip() or None,
+                keep_surplus=True,
             )
         except (ValueError, *DATABASE_ERRORS) as error:
             self._show_error(self._safe_error(error))
@@ -2393,6 +2630,7 @@ class MainWindow(QMainWindow):
         self._show_information("El abono fue anulado y el saldo se recalculó.")
 
     def _toggle_collection_history(self, expanded: bool) -> None:
+        self.history_person.setVisible(expanded)
         self.collection_history_toggle.setText(
             "Ocultar historial" if expanded else "Ver historial"
         )
@@ -2409,7 +2647,15 @@ class MainWindow(QMainWindow):
         self.collection_items.setSortingEnabled(False)
         self.collection_items.setRowCount(0)
         items = self.repository.list_collection_items()
-        monthly = self.repository.collection_monthly_summaries()
+        monthly = self.repository.collection_reconciliation()
+        selected_card = self.collection_card_filter.currentData()
+        with QSignalBlocker(self.collection_card_filter):
+            self.collection_card_filter.clear()
+            self.collection_card_filter.addItem('Todas las tarjetas', None)
+            for instrument in self.repository.list_all_instruments():
+                self.collection_card_filter.addItem(instrument['alias'], instrument['id'])
+            self.collection_card_filter.setCurrentIndex(max(0, self.collection_card_filter.findData(selected_card)))
+        selected_card = self.collection_card_filter.currentData()
         personal = sum(int(i["remaining_cents"]) for i in items if i["participant_role"] == "PERSONAL")
         family = sum(int(i["remaining_cents"]) for i in items if i["participant_role"] == "FAMILY")
         unknown = sum(int(i["remaining_cents"]) for i in items if i["participant_role"] == "UNKNOWN")
@@ -2419,34 +2665,46 @@ class MainWindow(QMainWindow):
             + (f" · Históricos por revisar: {format_money(unknown)}" if unknown else "")
         )
         self.collection_personal_card.findChild(QLabel, 'summaryAmount').setText(format_money(personal))
+        self.collection_personal_card.setToolTip('Total global de todas las tarjetas; no cambia con el filtro.')
+        self.collection_family_card.setToolTip('Total global de todas las tarjetas; no cambia con el filtro.')
         self.collection_family_card.findChild(QLabel, 'summaryAmount').setText(format_money(family))
         self.collection_totals.setVisible(bool(unknown))
         role = self.collection_filter.currentData()
         for item in items:
             if role != "ALL" and item["participant_role"] != role:
                 continue
+            detail = monthly[item['receivable_id']]
+            if selected_card is not None and detail['instrument_id'] != selected_card:
+                continue
             row = self.collection_items.rowCount()
             self.collection_items.insertRow(row)
             values = (
                 item["user_name"],
                 item["user_id"],
-                item["source_name"] or "Sin comercio identificado",
+                (item["source_name"] or "Sin comercio identificado") + '\n' + detail['alias'] + ' · ' + detail['modality'],
                 format_money(int(item["sale_cents"])),
                 format_money(int(item["paid_cents"])),
                 format_money(int(item["remaining_cents"])),
-                item["status"],
+                'Inconsistencia de distribución' if detail['inconsistent'] else item['status'],
                 item["receivable_id"],
                 item["source_kind"],
                 str(item["source_date"] or "Sin fecha")[:10],
                 self._participation_label(item["participant_role"]),
-                format_money(monthly[item['receivable_id']]['current_cents']),
+                format_money(detail['current_cents']) + ('' if detail['is_msi'] else ' · acumulado'),
                 format_money(monthly[item['receivable_id']]['future_cents']),
-                format_money(monthly[item['receivable_id']]['overdue_cents']),
+                format_money(detail['overdue_cents']),
+                detail['alias'], detail['modality'], format_money(detail['undistributed_cents']),
             )
             for column, value in enumerate(values):
                 self.collection_items.setItem(
                     row, column, QTableWidgetItem(str(value))
                 )
+            self.collection_items.item(row, 11).setToolTip(
+                'Cuotas MSI del mes actual; no incluye saldo sin distribución.' if detail['is_msi'] else
+                'Pendiente acumulado de compra normal, incluida deuda anterior; no es un vencimiento bancario de este mes.')
+            self.collection_items.item(row, 16).setToolTip(
+                'Inconsistencia: las cuotas superan la deuda; no se corregirá automáticamente.' if detail['inconsistent'] else
+                'Parte de la deuda existente sin distribución de vencimiento. No es otra deuda ni una cuota bancaria.')
             self.collection_items.item(row, 0).setToolTip(
                 "Participación histórica reconstruida del reparto guardado. "
                 "Su cuenta de seguimiento se crea al registrar el primer abono."
@@ -2469,7 +2727,7 @@ class MainWindow(QMainWindow):
                 f"{self.collection_items.item(row, 6).text()}"
             )
         self.collection_items.resizeRowsToContents()
-        self._style_collection_table(self.collection_items, (3, 4, 5, 11, 12, 13))
+        self._style_collection_table(self.collection_items, (3, 4, 5, 11, 12, 13, 16))
         self.collections_empty_notice.setVisible(self.collection_items.rowCount() == 0)
         self._show_collection_details()
 
@@ -2493,6 +2751,11 @@ class MainWindow(QMainWindow):
 
     def _reflow_collections(self):
         narrow = self.collections_scroll.viewport().width() < 950
+        if hasattr(self, 'collection_summary_grid'):
+            for card in (self.collection_personal_card,self.collection_family_card):
+                self.collection_summary_grid.removeWidget(card)
+            self.collection_summary_grid.addWidget(self.collection_personal_card,0,0)
+            self.collection_summary_grid.addWidget(self.collection_family_card,1 if narrow else 0,0 if narrow else 1)
         payment = self.collection_payment_layout
         payment.removeWidget(self.record_collection_button)
         payment.addWidget(self.record_collection_button, 2 if narrow else 1, 1 if narrow else 2)
@@ -2571,7 +2834,7 @@ class MainWindow(QMainWindow):
         if item is None:
             return
         remaining_cents = int(item["remaining_cents"])
-        monthly = self.repository.collection_monthly_summaries()[receivable_id]
+        monthly = self.repository.collection_reconciliation()[receivable_id]
         self.collection_current_balance.setText(
             f"{self._participation_label(item['participant_role'])}: "
             f"pendiente {format_money(remaining_cents)} · {item['status']}\n"
@@ -2581,15 +2844,20 @@ class MainWindow(QMainWindow):
         if monthly['is_msi']:
             self.collection_current_balance.setText(
                 f"Deuda total del plan pendiente: {format_money(remaining_cents)}\n"
-                f"Este mes: {format_money(monthly['current_cents'])} · "
+                f"Cuotas MSI de este mes: {format_money(monthly['current_cents'])} · "
                 f"Meses futuros: {format_money(monthly['future_cents'])} · "
                 f"Meses anteriores pendientes: {format_money(monthly['overdue_cents'])} · "
                 f"Sin fecha: {format_money(monthly['undated_cents'])}")
+        self.collection_current_balance.setText(self.collection_current_balance.text()
+            + f"\n{monthly['alias']} · {monthly['modality']}"
+            + (f"\nPendiente sin vencimiento distribuido: {format_money(monthly['undistributed_cents'])}" if monthly['is_msi'] else
+               '\nPendiente normal acumulado; puede incluir deuda de meses anteriores.')
+            + ('\nInconsistencia de distribución: revisa el reparto; no se ajustará automáticamente.' if monthly['inconsistent'] else ''))
         self.record_collection_button.setText(
             "Registrar abono personal" if item["participant_role"] == "PERSONAL" else "Registrar abono"
         )
         self.collection_amount.setText(
-            f"{Decimal(monthly['current_cents']) / Decimal('100'):.2f}"
+            f"{Decimal(monthly['current_cents'] if monthly['is_msi'] else remaining_cents) / Decimal('100'):.2f}"
         )
 
     def _record_collection(self) -> None:
@@ -2605,6 +2873,18 @@ class MainWindow(QMainWindow):
             amount = self._parse_mxn_to_cents(self.collection_amount.text())
             receivable_id = self.collection_items.item(row, 7).text()
             receipt_description = self.collection_items.item(row,0).text()+' · '+self.collection_items.item(row,2).text()+' · '+date_label(self.collection_received_date.text().strip())
+            share=next((s for s in self.repository.list_collection_items() if s['receivable_id']==receivable_id),None)
+            if share is None:raise ValueError('La participación cambió; vuelve a seleccionarla.')
+            scope=self.repository.collection_reconciliation()[receivable_id]
+            order=self.repository.get_order(share['order_id']) if share.get('order_id') else None
+            is_msi=scope['is_msi'] or bool(order and order['purchase_mode']=='MSI')
+            limit=scope['current_cents']+scope['overdue_cents'] if is_msi else max(0,share['remaining_cents'])
+            if amount>limit:
+                from valenza.gui.person_receipts import review_individual_surplus
+                if review_individual_surplus(self,share,amount,self.collection_received_date.text().strip(),self.collection_reference.text().strip() or None):
+                    self.collection_amount.clear();self.collection_reference.clear()
+                    self._show_saved_information('Abono registrado; el sobrante quedó a favor sin cubrir cuotas futuras.', 'Cobros → Cuenta por persona / Ver historial')
+                return
             self.repository.record_receipt(
                 payment_id=str(uuid4()),
                 receivable_id=receivable_id,
@@ -2617,7 +2897,7 @@ class MainWindow(QMainWindow):
             return
         finally:
             self._collection_receipt_in_progress = False
-            self.record_collection_button.setEnabled(True)
+            self._update_action_states()
         self.collection_amount.clear()
         self.collection_reference.clear()
         self.collection_received_date.setText(date.today().isoformat())
@@ -2670,15 +2950,15 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(page)
         title = QLabel("Configuración")
         title.setObjectName("pageTitle")
-        layout.addWidget(title)
+        layout.addWidget(page_banner(title, 'settings'))
         notice = QLabel(
-            "Elige al propietario de Valenza y administra tus respaldos. "
+            "Aquí puedes cambiar tu identidad en la app y guardar una copia de tus datos. "
             "Cambiar el propietario no modifica pedidos ni deudas anteriores."
         )
         notice.setWordWrap(True)
         layout.addWidget(notice)
 
-        owner_card, owner_body = warm_section('Personas y propietario')
+        owner_card, owner_body = warm_section('Quién aparece como «Yo»')
         layout.addWidget(owner_card)
         self.owner_current = QLabel(); self.owner_current.setWordWrap(True)
         owner_body.addWidget(self.owner_current)
@@ -2705,7 +2985,7 @@ class MainWindow(QMainWindow):
         self.owner_people_table.hide()
 
         self.owner_selection = QLabel(
-            "Selecciona una persona activa para configurar el propietario."
+            "Elige tu nombre si quieres cambiar quién aparece como «Yo»."
         )
         self.owner_selection.setWordWrap(True)
         owner_body.addWidget(self.owner_selection)
@@ -2810,6 +3090,28 @@ class MainWindow(QMainWindow):
         self.maintenance_result.setPlainText(f'Respaldo restaurado. Se conservó la copia anterior:\n{safety}')
         self._show_information('Restauración completada; se conservó la copia anterior.')
 
+    def _monthly_spending(self, export=False):
+        if self.repository is None:
+            return
+        end = self._forecast_date()
+        card = self.dashboard_card_picker.currentData()
+        if export:
+            path, _ = QFileDialog.getSaveFileName(self, 'Guardar PDF general de todas las personas',
+                                                   f'reparto-{end:%Y-%m}.pdf', 'PDF (*.pdf)')
+            if not path:
+                return
+        from valenza.gui.spending import monthly_report, show_spending
+        try:
+            report = monthly_report(self.repository, end, card)
+            if export:
+                from valenza.gui.pdf_report import write_general
+                write_general(report, path)
+                self._show_information('PDF general guardado en ' + str(Path(path).resolve()))
+            else:
+                self.spending_dialog = show_spending(self, report)
+        except (OSError, ValueError, ImportError, *DATABASE_ERRORS) as error:
+            self._show_error('No se pudo preparar el reporte de gastos. ' + str(error))
+
     def _export_family_pdf(self, user_id=None):
         if not user_id or isinstance(user_id,bool):
             row = self._selected_row(self.collection_items)
@@ -2817,21 +3119,35 @@ class MainWindow(QMainWindow):
                 self._show_error('Selecciona una participación de la persona que quieres consultar.')
                 return
             user_id = self.collection_items.item(row, 1).text()
-        path, _ = QFileDialog.getSaveFileName(self, 'Guardar estado de cuenta de esta persona', 'estado-de-cuenta.pdf', 'PDF (*.pdf)')
+        person = self.repository.get_person(user_id)
+        if not person:
+            self._show_error('Elige una persona registrada para generar su PDF.')
+            return
+        name = person['name']
+        slug = re.sub(r'[^\w-]+', '-', name).strip('-')[:60] or 'persona'
+        period = self._forecast_date()
+        path, _ = QFileDialog.getSaveFileName(self, 'Guardar PDF de ' + name,
+                                               f'estado-{slug}-{period:%Y-%m}.pdf', 'PDF (*.pdf)')
         if not path:
             return
         try:
-            write_family_pdf(self.repository.family_statement(user_id), path, repository=self.repository)
+            write_family_pdf(self.repository.family_statement(user_id), path, repository=self.repository,personal_as_of=self._forecast_date())
         except ImportError:
             self._show_error('Instala la dependencia local PyMuPDF para generar PDF.')
             return
-        except Exception:
-            self._show_error('No se pudo generar el PDF. Comprueba el destino y sus permisos. No se modificaron movimientos.')
+        except ValueError as error:
+            self._show_error('Revisa la cuenta de ' + name + '. ' + str(error))
+            return
+        except OSError:
+            self._show_error('No se pudo guardar el PDF. Cierra el archivo si está abierto o elige otra carpeta.')
+            return
+        except Exception as error:
+            self._show_error('No se pudo generar el PDF de ' + name + '. ' + self._safe_error(error))
             return
         self._show_information('Estado de cuenta PDF generado: '+str(Path(path).resolve())+' · No se modificaron saldos.')
 
     def _toggle_personal_privacy(self, visible):
-        self.dashboard_privacy.setText('👁 Ocultar importes' if visible else '👁 Mostrar importes')
+        self.dashboard_privacy.setText('Ocultar mis importes' if visible else 'Mostrar mis importes')
         self.dashboard_privacy.setAccessibleName('Ocultar importes personales' if visible else 'Mostrar importes personales')
         self._refresh_dashboard()
 
@@ -2843,11 +3159,12 @@ class MainWindow(QMainWindow):
             self.dashboard_result_details.setPlainText('Importes personales ocultos. ' + EXPLANATION)
             return
         projection = personal_result(self.repository)
-        rows = projection['rows']
+        selected_card = self.dashboard_card_picker.currentData()
+        rows = [r for r in projection['rows'] if selected_card is None or self.repository.get_order(r['order_id'])['instrument_id']==selected_card]
         parts = ['<b>Resultado personal previsto · por operación</b><br>']
         for number,row in enumerate(rows,1):
             parts.append(f"<p><b>{escape(row['merchant'])}</b> · {escape(date_label(row['date']))} · Operación {number}<br>Costo efectivo: {format_money(row['cost_cents'])} · Asignado a familiares: {format_money(row['family_cents'])}<br>Resultado personal previsto {result_label(row['result_cents'])}: <b>{format_money(abs(row['result_cents']))}</b></p>")
-        total = projection['result_cents']
+        total = sum(r['result_cents'] for r in rows)
         parts.append(f"<p>Total costo efectivo: {format_money(sum(r['cost_cents'] for r in rows))}<br>Total asignado a familiares: {format_money(sum(r['family_cents'] for r in rows))}<br><b>Resultado personal previsto total {result_label(total)}: {format_money(abs(total))}</b></p>{EXPLANATION}")
         self.dashboard_result_details.setHtml(''.join(parts))
 
@@ -2892,7 +3209,7 @@ class MainWindow(QMainWindow):
     def _load_selected_owner(self) -> None:
         person_id = self._selected_owner_id()
         if person_id is None:
-            self.owner_selection.setText("Selecciona una persona activa para configurar el propietario.")
+            self.owner_selection.setText("Elige tu nombre si quieres cambiar quién aparece como «Yo».")
             return
         person = self.repository.get_person(person_id)
         if person is not None:
@@ -2946,7 +3263,7 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(page)
         title = QLabel("Usuarios")
         title.setObjectName("pageTitle")
-        layout.addWidget(title)
+        layout.addWidget(page_banner(title, 'people'))
         notice = QLabel(
             "Administra las personas de la base activa. Desactivar una persona "
             "conserva sus movimientos y deudas históricas."
@@ -2955,10 +3272,14 @@ class MainWindow(QMainWindow):
         notice.setWordWrap(True)
         layout.addWidget(notice)
         self.people_summary = QLabel(); self.people_summary.setWordWrap(True)
+        self.people_summary.setStyleSheet('color:#804728;font-weight:600;padding:4px 0;')
         layout.addWidget(self.people_summary)
-        self.people_empty = QLabel('Aún no hay personas. Escribe un nombre para crear la primera.')
+        self.people_empty = QLabel('Escribe tu nombre y marca «Soy yo». Luego agrega a quienes compartan gastos contigo.')
         self.people_empty.setWordWrap(True); layout.addWidget(self.people_empty)
-        editor, editor_body = warm_section('Persona · crear o editar selección')
+        editor, editor_body = warm_section('Nueva persona')
+        self.person_mode = editor_body.itemAt(0).widget()
+        self.person_mode.setTextFormat(Qt.TextFormat.PlainText)
+        self.person_mode.setWordWrap(True)
         layout.addWidget(editor)
 
         form = QGridLayout()
@@ -2967,8 +3288,8 @@ class MainWindow(QMainWindow):
         self.person_name.setAccessibleName('Nombre de la persona')
         self.person_name.setPlaceholderText("Nombre de la persona")
         form.addWidget(self.person_name, 0, 1)
-        self.person_owner = QCheckBox("Es propietario")
-        self.person_owner.setToolTip('Identidad explícita. Cambiar el propietario requiere confirmación; no reclasifica deudas históricas.')
+        self.person_owner = QCheckBox("Soy yo")
+        self.person_owner.setToolTip('Marca tu nombre para identificar tu parte. En Configuración puedes cambiar quién aparece como propietario.')
         form.addWidget(self.person_owner, 0, 2)
         editor_body.addLayout(form)
 
@@ -2987,7 +3308,8 @@ class MainWindow(QMainWindow):
         self.reactivate_person_button = QPushButton("Reactivar")
         self.reactivate_person_button.clicked.connect(self._reactivate_person)
         actions.addWidget(self.reactivate_person_button, 1, 1)
-        clear_button = QPushButton("Limpiar selección")
+        clear_button = QPushButton("Nueva persona")
+        self.new_person_button = clear_button
         clear_button.clicked.connect(self._clear_person_form)
         actions.addWidget(clear_button, 1, 2)
         for index in range(actions.count()):
@@ -3133,8 +3455,7 @@ class MainWindow(QMainWindow):
         heading = QHBoxLayout()
         title = QLabel('Pedidos')
         title.setObjectName('pageTitle')
-        heading.addWidget(title)
-        heading.addStretch()
+        heading.addWidget(page_banner(title, 'receipt'), 1)
         outer.addLayout(heading)
         toolbar = FlowLayout()
         self.new_expense_button = QPushButton('Nuevo gasto')
@@ -3179,12 +3500,16 @@ class MainWindow(QMainWindow):
         layout.addWidget(notice)
 
         general = QFormLayout()
-        self.order_merchant = QLineEdit()
+        from valenza.gui.order_names import picker
+        self.order_title = picker('Título del pedido')
+        self.order_title.setToolTip('Elige un título de la lista o escribe uno nuevo. Podrás volver a usarlo.')
+        self.merchant_picker = picker('Comercio')
+        self.order_merchant = self.merchant_picker.lineEdit()
         self.order_merchant.setAccessibleName('Comercio de la compra, obligatorio')
         self.order_merchant.setPlaceholderText("Nombre del comercio")
         self.order_date = QLineEdit(date.today().isoformat())
         self.order_date.setAccessibleName('Fecha de compra, AAAA-MM-DD')
-        self.order_date.setToolTip('Fecha de compra registrada; no es la fecha de corte ni el vencimiento.')
+        self.order_date.setToolTip('Escribe año, mes y día. Ejemplo 2026-10-21.')
         self.order_institution = QComboBox()
         self.order_institution.currentIndexChanged.connect(self._refresh_order_instruments)
         self.order_instrument = QComboBox()
@@ -3194,10 +3519,12 @@ class MainWindow(QMainWindow):
         self.manual_information_sections = []
         layout.addLayout(self.manual_information_grid)
         section, section_body = warm_section('Datos del gasto')
+        section_body.addWidget(QLabel('Título del pedido · elige o escribe'))
+        section_body.addWidget(self.order_title)
         basic = QGridLayout()
         basic.setColumnStretch(1, 1)
         basic.setColumnStretch(3, 1)
-        for row, pairs in enumerate(((('Comercio *', self.order_merchant), ('Fecha de compra *', self.order_date)),
+        for row, pairs in enumerate(((('Comercio *', self.merchant_picker), ('Fecha de compra (AAAA-MM-DD) *', self.order_date)),
                                       (('Institución *', self.order_institution), ('Cuenta / tarjeta *', self.order_instrument)))):
             for column, (text, field) in enumerate(pairs):
                 label = QLabel(text); label.setBuddy(field)
@@ -3208,8 +3535,8 @@ class MainWindow(QMainWindow):
         self.manual_information_grid.addWidget(section, 0, 0)
         general.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         self.order_purchase_mode = QComboBox()
-        self.order_purchase_mode.addItem("Contado", "CASH")
-        self.order_purchase_mode.addItem("MSI", "MSI")
+        self.order_purchase_mode.addItem("Un solo pago", "CASH")
+        self.order_purchase_mode.addItem("Meses sin intereses (MSI)", "MSI")
         self.order_purchase_mode.currentIndexChanged.connect(self._toggle_msi_fields)
         general.addRow("Modalidad", self.order_purchase_mode)
         self.order_installments = QSpinBox()
@@ -3221,25 +3548,33 @@ class MainWindow(QMainWindow):
         self.order_amount_basis.addItem('CADA MENSUALIDAD', 'INSTALLMENT')
         self.order_amount_basis.currentIndexChanged.connect(self._update_order_preview)
         self.order_installments.valueChanged.connect(self._update_order_preview)
-        general.addRow('Base de captura', self.order_amount_basis)
+        general.addRow('¿Qué importe vas a escribir?', self.order_amount_basis)
         self.order_basis_note = QLabel('En mensualidades, todos los importes capturados corresponden a una cuota; se multiplican una sola vez por el número de cuotas.')
         self.order_basis_note.setWordWrap(True)
         self.order_basis_note.setToolTip(self.order_basis_note.text())
-        self.order_basis_note.setText('Por cuota: conceptos, reparto y cargo se multiplican una sola vez por el plazo.')
+        self.order_basis_note.setText('Ejemplo para 3 meses de $100. Escribe $300 si elegiste el total o $100 si elegiste cada mensualidad.')
         self.order_basis_note.setObjectName('secondaryText')
         general.addRow(self.order_basis_note)
         self.order_basis_label = general.labelForField(self.order_amount_basis)
         self.order_first_due_date = QLineEdit()
         self.order_first_due_date.setAccessibleName('Primer vencimiento MSI, AAAA-MM-DD, obligatorio para un plan nuevo')
-        self.order_first_due_date.setPlaceholderText("AAAA-MM-DD; confirmar con institución")
+        self.order_first_due_date.setPlaceholderText("AAAA-MM-DD")
+        self.order_first_due_date.textEdited.connect(lambda _:setattr(self,'_msi_due_manual',True))
+        self.order_suggest_due=QPushButton('Usar fecha sugerida por la tarjeta')
+        self.order_suggest_due.clicked.connect(lambda:self._suggest_order_due(force=True))
         self.order_interest = MxnLineEdit()
         self.order_interest.setPlaceholderText("0.00")
         self.order_interest.textChanged.connect(self._update_order_preview)
         general.addRow("Número de cuotas", self.order_installments)
         general.addRow("Vencimiento primera cuota *", self.order_first_due_date)
+        general.addRow('',self.order_suggest_due)
+        self.order_calendar_notice = QLabel()
+        self.order_calendar_notice.setWordWrap(True)
+        self.order_calendar_notice.setObjectName('secondaryText')
+        general.addRow('', self.order_calendar_notice)
         general.addRow("Intereses del plan (MXN, opcional)", self.order_interest)
         self.order_msi_labels = tuple(general.labelForField(w) for w in (
-            self.order_installments, self.order_first_due_date, self.order_interest
+            self.order_installments, self.order_first_due_date, self.order_interest,self.order_suggest_due
         ))
         self._toggle_msi_fields()
         section_body.addLayout(general)
@@ -3266,6 +3601,10 @@ class MainWindow(QMainWindow):
         self.correct_charge_button.clicked.connect(self._correct_existing_order_charge)
         self.correct_charge_button.hide()
         amounts.addWidget(self.correct_charge_button, 4, 0, 1, 2, Qt.AlignmentFlag.AlignLeft)
+        self.copy_charge = QPushButton('Sin descuento · usar el total')
+        self.copy_charge.clicked.connect(lambda: self.order_charged.setText(self.order_original.text()))
+        self.copy_charge.setToolTip('Copia la suma de los conceptos al cargo real. Comprueba el importe antes de guardar.')
+        amounts.addWidget(self.copy_charge, 5, 0, 1, 2, Qt.AlignmentFlag.AlignLeft)
         self.manual_edit_id = None
         self.manual_expected_concepts = None
         self.manual_dialog.rejected.connect(self._cancel_manual_edit)
@@ -3284,15 +3623,26 @@ class MainWindow(QMainWindow):
         self.manual_concepts.verticalHeader().hide()
         concept_section, concept_body = warm_section('Conceptos y reparto')
         self.manual_concept_section = concept_section
+        concept_help = QLabel('Haz doble clic para escribir el concepto y su importe. Usa una fila por artículo o una sola para toda la compra. Pulsa Dividir si la comparten.')
+        concept_help.setWordWrap(True)
+        concept_body.addWidget(concept_help)
+        self.use_title = QPushButton('Usar título como concepto')
+        self.use_title.clicked.connect(self._title_as_concept)
+        concept_body.addWidget(self.use_title, 0, Qt.AlignmentFlag.AlignLeft)
         concept_body.addWidget(self.manual_concepts)
         layout.addWidget(concept_section)
         concepts_actions = QHBoxLayout()
         add_concept = QPushButton('Agregar concepto')
-        add_concept.clicked.connect(lambda: self._add_manual_concept())
+        self.add_concept_button = add_concept
+        add_concept.clicked.connect(self._append_concept)
         remove_concept = QPushButton('Eliminar concepto seleccionado')
         remove_concept.clicked.connect(self._remove_manual_concept)
         concepts_actions.addWidget(add_concept)
         concepts_actions.addWidget(remove_concept)
+        self.remove_concept_button = remove_concept
+        self.manual_concepts.currentCellChanged.connect(
+            lambda row, *_: remove_concept.setEnabled(row >= 0))
+        remove_concept.setEnabled(False)
         concept_body.addLayout(concepts_actions)
         summary_section, summary_body = warm_section('Importes y reparto que se guardarán')
         summary_body.addLayout(amounts)
@@ -3334,6 +3684,9 @@ class MainWindow(QMainWindow):
         self.save_order_button.clicked.connect(self._save_order)
         scroll.setWidget(content)
         dialog_root.addWidget(scroll, 1)
+        from valenza.gui.order_guidance import OrderHint
+        self.manual_hint = OrderHint(self.manual_scroll)
+        dialog_root.addWidget(self.manual_hint)
         footer = QHBoxLayout()
         self.cancel_manual_button = QPushButton('Cerrar y conservar borrador')
         self.cancel_manual_button.clicked.connect(self.manual_dialog.reject)
@@ -3355,16 +3708,58 @@ class MainWindow(QMainWindow):
         self.order_filter = QComboBox()
         self.order_filter.setAccessibleName('Filtrar pedidos por estado')
         self.order_filter.addItem("Activos", "ACTIVE")
-        self.order_filter.addItem("Anulados", "CANCELLED")
         self.order_filter.addItem("Todos", "ALL")
+        self.order_filter.addItem("Anulados", "CANCELLED")
         self.order_filter.currentIndexChanged.connect(self._refresh_orders)
         toolbar.addWidget(QLabel('Mostrar:'))
         toolbar.addWidget(self.order_filter)
-        self.orders_table = QTableWidget(0, 9)
+        self.order_sort = QComboBox()
+        self.order_sort.setAccessibleName('Ordenar pedidos por fecha de compra')
+        self.order_sort.addItem('Más recientes primero', 'DATE_DESC')
+        self.order_sort.addItem('Más antiguos primero', 'DATE_ASC')
+        self.order_sort.setMinimumContentsLength(21)
+        self.order_sort.setMinimumWidth(220)
+        self.order_sort.setToolTip('Ordena por la fecha de compra registrada en cada pedido.')
+        self.order_sort.currentIndexChanged.connect(self._refresh_orders)
+        toolbar.addWidget(QLabel('Fecha de compra:'))
+        toolbar.addWidget(self.order_sort)
+        filters=FlowLayout()
+        self.order_person_filter=QComboBox();self.order_card_filter=QComboBox()
+        self.order_month_filter=QComboBox();self.order_paid_filter=QComboBox()
+        self.order_paid_filter.addItem('Todos los pagos',None)
+        self.order_paid_filter.addItem('Pendiente','PENDING');self.order_paid_filter.addItem('Pagado','PAID')
+        for label,control in [('Persona',self.order_person_filter),('Tarjeta',self.order_card_filter),('Mes de corte',self.order_month_filter),('Estado de pago',self.order_paid_filter)]:
+            control.setAccessibleName('Filtrar pedidos por '+label.lower())
+            group=QWidget();group_layout=QVBoxLayout(group);group_layout.setContentsMargins(0,0,6,0)
+            group_layout.setSpacing(3);group_layout.addWidget(QLabel(label));group_layout.addWidget(control)
+            control.setMinimumContentsLength(12)
+            control.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            control.currentTextChanged.connect(control.setToolTip)
+            filters.addWidget(group)
+            control.currentIndexChanged.connect(self._refresh_orders)
+        search_line=QHBoxLayout()
+        self.order_search=QLineEdit();self.order_search.setPlaceholderText('Buscar por título, comercio, referencia o concepto')
+        self.order_search.setAccessibleName('Buscar en pedidos');self.order_search.setClearButtonEnabled(True)
+        self.order_search.textChanged.connect(self._refresh_orders)
+        self.order_clear_filters=QPushButton('Limpiar filtros')
+        self.order_clear_filters.clicked.connect(self._clear_order_filters)
+        search_line.addWidget(self.order_search,1);search_line.addWidget(self.order_clear_filters)
+        outer.addLayout(search_line)
+        self.order_filter_panel = QWidget()
+        self.order_filter_panel.setLayout(filters)
+        self.order_filter_panel.hide()
+        self.order_filter_toggle = QPushButton('Filtros')
+        self.order_filter_toggle.setCheckable(True)
+        self.order_filter_toggle.toggled.connect(self.order_filter_panel.setVisible)
+        search_line.insertWidget(1, self.order_filter_toggle)
+        outer.addWidget(self.order_filter_panel)
+        self.order_results_label=QLabel();self.order_results_label.setObjectName('secondaryText')
+        self.order_results_label.setWordWrap(True);outer.addWidget(self.order_results_label)
+        self.orders_table = QTableWidget(0, 12)
         self.orders_table.setObjectName("ordersTable")
         self.orders_table.setHorizontalHeaderLabels(
-            ["Comercio", "Fecha", "Original", "Cargo real", "Descuento",
-             "Yo (vigente)", "Familia (vigente)", "Estado", "ID"]
+            ["Título", "Fecha", "Original", "Cargo real", "Descuento",
+             "Yo sin descuento", "Familia (vigente)", "Estado de abonos", "ID",'Cuota del mes','Falta cobrar · total','Participantes · este mes']
         )
         for column in (5, 6):
             self.orders_table.horizontalHeaderItem(column).setToolTip(
@@ -3384,7 +3779,17 @@ class MainWindow(QMainWindow):
         for column in range(1, 8):
             self.orders_table.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
         self.orders_table.itemSelectionChanged.connect(self._show_order_detail)
+        self.orders_table.cellClicked.connect(lambda *_: self._open_order_detail())
+        self.orders_table.activated.connect(lambda *_: self._open_order_detail())
         layout.addWidget(self.orders_table)
+        from valenza.gui.orders_overview import OrdersOverview
+        self.orders_overview=OrdersOverview()
+        self.orders_overview.selected.connect(self._select_overview_order)
+        layout.insertWidget(layout.indexOf(self.orders_table),self.orders_overview)
+        self.orders_table.hide()
+        table_toggle=QPushButton('Ver tabla completa');table_toggle.setCheckable(True)
+        table_toggle.toggled.connect(self.orders_table.setVisible)
+        layout.insertWidget(layout.indexOf(self.orders_table),table_toggle)
         self.orders_empty_notice = QLabel()
         self.orders_empty_notice.setObjectName('secondaryText')
         self.orders_empty_notice.setWordWrap(True)
@@ -3392,8 +3797,21 @@ class MainWindow(QMainWindow):
         self.cancel_order_button = QPushButton("Anular pedido seleccionado")
         self.cancel_order_button.setObjectName('dangerAction')
         self.cancel_order_button.clicked.connect(self._cancel_selected_order)
+        self.delete_order_button = QPushButton("Eliminar pedido y todo su historial")
+        self.delete_order_button.setObjectName('dangerAction')
+        self.delete_order_button.clicked.connect(self._delete_selected_order)
+        self.edit_title_button = QPushButton('Editar título')
+        self.edit_title_button.clicked.connect(self._edit_order_title)
         self.edit_order_button = QPushButton("Editar comercio")
         self.edit_order_button.clicked.connect(self._edit_order_merchant)
+        self.edit_order_date_button = QPushButton("Editar fecha")
+        self.edit_order_date_button.clicked.connect(self._edit_order_date)
+        self.register_refund_button = QPushButton('Registrar devolución')
+        self.register_refund_button.clicked.connect(self._register_existing_order_refund)
+        self.register_refund_button.setEnabled(False)
+        self.manage_refunds_button = QPushButton('Ver / editar / eliminar devoluciones')
+        self.manage_refunds_button.clicked.connect(self._manage_order_refunds)
+        self.manage_refunds_button.setEnabled(False)
         self.accredit_refund_button = QPushButton('Acreditar devolución pendiente')
         self.accredit_refund_button.clicked.connect(self._confirm_pending_product_refund)
         self.accredit_refund_button.setEnabled(False)
@@ -3402,14 +3820,17 @@ class MainWindow(QMainWindow):
         self.repurchase_button.setEnabled(False)
         self.edit_concepts_button = QPushButton('Editar conceptos y reparto')
         self.edit_concepts_button.clicked.connect(self._edit_manual_expense)
+        self.settle_order_button = QPushButton('Saldar este pedido · persona y mes')
+        self.settle_order_button.setToolTip(
+            'Marca solo la parte de la persona y el mes elegidos.')
+        self.settle_order_button.clicked.connect(self._settle_selected_order_period)
         self.msi_button = QPushButton('MSI / mensualidades')
         self.msi_button.clicked.connect(self._msi_dialog)
         self.order_actions_grid = QGridLayout()
         self.order_action_groups = []
-        for caption, buttons in [('Editar', (self.edit_order_button, self.edit_concepts_button)),
-                                 ('Devoluciones y recompra', (self.accredit_refund_button, self.repurchase_button)),
+        for caption, buttons in [('Devoluciones y recompra', (self.register_refund_button, self.manage_refunds_button, self.accredit_refund_button, self.repurchase_button)),
                                  ('Financiamiento', (self.msi_button,)),
-                                 ('Acción delicada', (self.cancel_order_button,))]:
+                                 ('Acciones delicadas', (self.cancel_order_button, self.delete_order_button))]:
             group, body = warm_section(caption)
             for button in buttons:
                 button.setIcon(line_icon('calendar' if button is self.msi_button else 'receipt'))
@@ -3417,13 +3838,14 @@ class MainWindow(QMainWindow):
             body.addStretch()
             self.order_action_groups.append(group)
             self.order_actions_grid.addWidget(group, len(self.order_action_groups)-1, 0)
-        layout.addLayout(self.order_actions_grid)
+        self.order_actions_panel=QWidget()
+        self.order_actions_panel.setLayout(self.order_actions_grid)
+        self.order_actions_panel.hide()
         self.order_detail = QTextEdit()
         self.order_detail.setObjectName("orderDetail")
         self.order_detail.setReadOnly(True)
         self.order_detail.setPlaceholderText('Selecciona un pedido para consultar compra, devolución, participaciones y beneficio personal.')
         self.order_detail.setMinimumHeight(90)
-        self.order_detail.setMaximumHeight(230)
         detail_section, detail_body = warm_section('Detalle del pedido seleccionado')
         self.order_payment_identity = PaymentIdentity()
         detail_body.addWidget(self.order_payment_identity)
@@ -3444,7 +3866,40 @@ class MainWindow(QMainWindow):
         self.order_refund_tracking.hide()
         detail_body.addWidget(self.order_refund_tracking)
         detail_body.addWidget(self.order_detail)
-        layout.addWidget(detail_section)
+        self.order_detail_dialog = QDialog(self)
+        apply_warm_surface(self.order_detail_dialog, 'warmOrderDetail')
+        self.order_detail_dialog.setWindowTitle('Detalle del pedido')
+        self.order_detail_dialog.resize(900, 640)
+        self.order_detail_dialog.setMinimumSize(480, 320)
+        dialog_layout = QVBoxLayout(self.order_detail_dialog)
+        self.order_detail_heading = QLabel('Pedido')
+        self.order_detail_heading.setObjectName('pageTitle')
+        self.order_detail_heading.setTextFormat(Qt.TextFormat.PlainText)
+        self.order_detail_heading.setWordWrap(True)
+        dialog_layout.addWidget(self.order_detail_heading)
+        edit_actions = FlowLayout()
+        for button in (self.edit_title_button, self.edit_order_button, self.edit_order_date_button, self.edit_concepts_button,
+                       self.settle_order_button):
+            edit_actions.addWidget(button)
+        dialog_layout.addLayout(edit_actions)
+        self.order_detail_scroll = WarmScrollArea(self.order_detail_dialog)
+        self.order_detail_scroll.setWidgetResizable(True)
+        self.order_detail_scroll.viewport().installEventFilter(self)
+        detail_content = QWidget()
+        detail_layout = QVBoxLayout(detail_content)
+        detail_layout.setContentsMargins(0, 0, 0, 0)
+        detail_layout.addWidget(detail_section, 1)
+        self.order_actions_toggle=QPushButton('Devoluciones, mensualidades y acciones del pedido')
+        self.order_actions_toggle.setCheckable(True)
+        self.order_actions_toggle.toggled.connect(self.order_actions_panel.setVisible)
+        detail_layout.addWidget(self.order_actions_toggle)
+        detail_layout.addWidget(self.order_actions_panel)
+        self.order_detail_scroll.setWidget(detail_content)
+        dialog_layout.addWidget(self.order_detail_scroll, 1)
+        close_detail = QPushButton('Volver a pedidos')
+        close_detail.clicked.connect(self.order_detail_dialog.close)
+        dialog_layout.addWidget(close_detail)
+
         layout.addStretch()
         self._load_order_catalogs()
         self._reset_order_allocations()
@@ -3455,10 +3910,25 @@ class MainWindow(QMainWindow):
         self.order_date.textChanged.connect(self._update_order_preview)
         self.order_instrument.currentIndexChanged.connect(self._update_order_preview)
         self.order_first_due_date.textChanged.connect(self._update_order_preview)
+        self.order_instrument.currentIndexChanged.connect(self._review_order_calendar)
+        self.order_first_due_date.textChanged.connect(self._review_order_calendar)
+        self.order_date.textChanged.connect(self._review_order_calendar)
+        self.order_date.textChanged.connect(self._suggest_order_due)
+        self.order_instrument.currentIndexChanged.connect(self._suggest_order_due)
+        self.order_purchase_mode.currentIndexChanged.connect(self._suggest_order_due)
+        self.order_purchase_mode.currentIndexChanged.connect(self._review_order_calendar)
         self.order_interest.textChanged.connect(self._update_order_preview)
         return page
 
     def _open_manual_expense(self):
+        from valenza.gui.order_names import choices, populate
+        names, merchants = choices(self.repository)
+        self.order_title.setEnabled(not self.manual_edit_id)
+        self.merchant_picker.setEnabled(not self.manual_edit_id)
+        current = self.repository.get_order(self.manual_edit_id) if self.manual_edit_id else None
+        title = (current['title'] or current['merchant']) if current else self.order_title.currentText().strip() or names[0]
+        populate(self.order_title, names, title)
+        populate(self.merchant_picker, merchants, self.order_merchant.text())
         self._manual_started = True
         self.manual_heading.setText('Editar conceptos y reparto' if self.manual_edit_id else 'Nuevo gasto')
         self.cancel_manual_button.setText('Descartar cambios' if self.manual_edit_id else 'Cerrar y conservar borrador')
@@ -3468,7 +3938,7 @@ class MainWindow(QMainWindow):
             if self.manual_edit_id else
             'Al cerrar, este borrador se conserva mientras Valenza siga abierta.')
         available = self.screen().availableGeometry()
-        self.manual_dialog.resize(min(760, available.width() - 32), min(580, available.height() - 64))
+        self.manual_dialog.resize(min(820, available.width() - 32), min(720, available.height() - 64))
         if self.manual_edit_id:
             self.manual_dialog.show()
             return
@@ -3476,6 +3946,10 @@ class MainWindow(QMainWindow):
             self._add_manual_concept()
         self.manual_dialog.setWindowTitle('Nuevo gasto')
         self.manual_dialog.show()
+        if not self.order_merchant.text().strip():
+            self.manual_scroll.verticalScrollBar().setValue(0)
+            self.order_merchant.setFocus()
+        self._update_order_preview()
 
     def _cancel_manual_edit(self):
         if self.database is not None and self.manual_edit_id:
@@ -3506,10 +3980,36 @@ class MainWindow(QMainWindow):
             self.manual_concepts.setCellWidget(row, 2, assignment)
         self._update_manual_concepts()
 
+    def _title_as_concept(self):
+        table = self.manual_concepts
+        row = table.currentRow() if table.currentRow() >= 0 else 0
+        if not table.rowCount():
+            self._add_manual_concept()
+        item = table.item(row, 0)
+        if not item.text().strip():
+            item.setText(self.order_title.currentText().strip() or self.order_title.itemText(0))
+            table.setCurrentCell(row, 1)
+            table.editItem(table.item(row, 1))
+        else:
+            self._show_information('Ya hay un concepto en esa fila. Selecciona una fila vacía para usar el título.')
+
+    def _append_concept(self):
+        self._add_manual_concept()
+        table = self.manual_concepts
+        row = table.rowCount() - 1
+        table.setCurrentCell(row, 0)
+        self.manual_scroll.ensureWidgetVisible(table)
+        table.scrollToItem(table.item(row, 0))
+        table.editItem(table.item(row, 0))
+
     def _remove_manual_concept(self):
         row = self.manual_concepts.currentRow()
         if row >= 0:
             self.manual_concepts.removeRow(row)
+            if not self.manual_concepts.rowCount():
+                with QSignalBlocker(self.order_original):
+                    self.order_original.clear()
+                self.remove_concept_button.setEnabled(False)
             self._update_manual_concepts()
 
     def _read_manual_concepts(self):
@@ -3540,6 +4040,11 @@ class MainWindow(QMainWindow):
                 self.order_original.setReadOnly(True)
             self._update_order_preview()
         except ValueError:
+            with QSignalBlocker(self.order_original):
+                self.order_original.clear()
+            self.order_discount.setText('Por confirmar')
+            self.copy_charge.setEnabled(False)
+            self._guide_manual()
             self.order_summary.setText('Revisa los conceptos y sus repartos.')
             self.save_order_button.setEnabled(False)
         self.manual_concepts.resizeRowsToContents()
@@ -3586,6 +4091,8 @@ class MainWindow(QMainWindow):
             self._add_manual_concept(concept)
         self.manual_dialog.setWindowTitle('Editar conceptos y reparto')
         self._open_manual_expense()
+        self.manual_dialog.raise_()
+        self.manual_dialog.activateWindow()
 
     def _correct_existing_order_charge(self, _checked=False, *, use_editor_value=False):
         identity = self.manual_edit_id
@@ -3635,7 +4142,10 @@ class MainWindow(QMainWindow):
         if not path:
             return
         try:
-            draft = read_receipt(Path(path))
+            from valenza.gui.receipt_reader import read_with_progress
+            draft = read_with_progress(self, Path(path), read_receipt)
+            if draft is None:
+                return
             if ImportPreview(self.repository, draft, self).exec():
                 self._refresh_visible_data()
                 self._show_information('Pedido importado y guardado.')
@@ -3662,14 +4172,26 @@ class MainWindow(QMainWindow):
         for item in self.repository.list_instruments(institution_id) if institution_id else []:
             self.order_instrument.addItem(brand_icon(self.order_institution.currentText(), "institution"), str(item["alias"]), item["id"])
 
+    def _order_has_credit_instrument(self, order):
+        return bool(order and any(
+            instrument['id'] == order['instrument_id']
+            and instrument['instrument_type'] in ('CREDIT_CARD', 'CREDIT_LINE')
+            for instrument in self.repository.list_all_instruments()))
+
     def _show_order_detail(self) -> None:
+        self.register_refund_button.setEnabled(False)
+        self.manage_refunds_button.setEnabled(False)
         self.order_refund_tracking.hide()
         self.order_refund_tracking_text.clear()
         self.accredit_refund_button.setEnabled(False)
         self.repurchase_button.setEnabled(False)
+        self.settle_order_button.setEnabled(False)
         self.repurchase_button.setText('Lo compré de nuevo')
         rows = self.orders_table.selectionModel().selectedRows()
+        self.order_actions_toggle.setEnabled(bool(rows))
         if not rows:
+            self.order_actions_toggle.setChecked(False)
+            self.order_detail_dialog.close()
             self.order_payment_identity.set_instrument(None)
             self.order_detail.clear()
             return
@@ -3678,6 +4200,12 @@ class MainWindow(QMainWindow):
         self.order_payment_identity.set_instrument(self._brand_instrument(order["instrument_id"]) if order else None)
         if order is None:
             return
+        self.settle_order_button.setEnabled(order['order_status'] == 'ACTIVE'
+                                             and self._order_has_credit_instrument(order))
+        self.order_detail_heading.setText(f"{order['title'] or order['merchant']} · {date_label(order['ordered_at'])}")
+        self.order_detail_dialog.setWindowTitle(f"Pedido · {order['title'] or order['merchant']}")
+        self.register_refund_button.setEnabled(order['order_status'] == 'ACTIVE')
+        self.manage_refunds_button.setEnabled(bool(order['product_refunds']))
         lines = [
             f"{order['merchant']} · {date_label(order['ordered_at'])}",
             "\n1. Compra original y descuento",
@@ -3694,6 +4222,16 @@ class MainWindow(QMainWindow):
             for item in order["allocations"]
         ]
         evidence = order.get('import_evidence')
+        self.accredit_refund_button.setEnabled(order['order_status'] == 'ACTIVE' and
+            any(r['status'] == 'PENDING' for r in order['product_refunds']))
+        self.repurchase_button.setEnabled(order['order_status'] == 'ACTIVE' and
+            any(r['status'] == 'ACCREDITED' for r in order['product_refunds']))
+        if not evidence and order['product_refunds']:
+            evidence = dict(number='Registro manual', payment='Medio registrado',
+                            paid=order['charged_cents'], refund=0,
+                            products=[dict(description=c['description'], quantity=1, unit=c['amount_cents'],
+                                           allocations=c['allocations'], source_index=i)
+                                      for i, c in enumerate(self.repository.editable_order_concepts(order))])
         for concept in order.get('manual_concepts') or []:
             lines.append(f"Concepto: {concept['description']} · {format_money(concept['amount_cents'])}")
             for person, amount in concept['allocations'].items():
@@ -3711,9 +4249,9 @@ class MainWindow(QMainWindow):
                     if amount:
                         lines.append(f"  {people.get(person, person)}: {format_money(amount)}")
             lines.append("\n2. Devolución, recompra y compensación")
-            if evidence.get('kind') != 'MOBILE_TOPUP':
+            if order.get('import_evidence') and evidence.get('kind') != 'MOBILE_TOPUP':
                 lines.append(f"Devolución del PDF: {format_money(evidence['refund'])} · "
-                             f"Sin asignar: {format_money(evidence['refund'] - assigned_refund)}")
+                             f"Sin asignar: {format_money(max(0, evidence['refund'] - assigned_refund))}")
             if not order['product_refunds']:
                 lines.append('Sin devolución asociada a un concepto.')
             for refund in order['product_refunds']:
@@ -3780,6 +4318,73 @@ class MainWindow(QMainWindow):
             lines.append("Hay participaciones sin clasificar: revisar el resultado previsto.")
         self.order_detail.setHtml(financial_text_html("\n".join(lines)))
 
+    def _settle_selected_order_period(self):
+        order_id = self._table_id(self.orders_table, 8)
+        order = self.repository.get_order(order_id) if order_id else None
+        if not order or order['order_status'] != 'ACTIVE':
+            return
+        shares = [item for item in self.repository.list_collection_items()
+                  if item.get('order_id') == order_id
+                  and item['participant_role'] in ('PERSONAL', 'FAMILY')]
+        if not shares:
+            self._show_error('Este pedido no tiene participaciones que se puedan saldar.')
+            return
+        people = {str(person['id']): str(person['name']) for person in self.repository.list_people()}
+        labels = [people.get(str(item['user_id']), str(item['user_id'])) for item in shares]
+        counts = {label: labels.count(label) for label in labels}
+        options = [label if counts[label] == 1 else f"{label} · {item['user_id']}"
+                   for label, item in zip(labels, shares)]
+        selected, accepted = QInputDialog.getItem(
+            self, 'Saldar pedido', 'Persona cuya participación vas a saldar:', options, 0, False)
+        if not accepted:
+            return
+        share = shares[options.index(selected)]
+        user_id = str(share['user_id'])
+        from valenza.gui.order_months import payment_months
+        periods = sorted(payment_months(self.repository, order), reverse=True)
+        eligible_periods = []
+        for period in periods:
+            month = self.repository.collection_reconciliation(
+                as_of=date.fromisoformat(period + '-01')).get(share['receivable_id'])
+            if month and month.get('instrument_id') == order['instrument_id'] and month['current_cents'] > 0:
+                eligible_periods.append(period)
+        if not eligible_periods:
+            self._show_error('Esta persona no tiene pendiente de este pedido en ningún mes identificado.')
+            return
+        current_period = getattr(self, '_forecast_period', '')
+        default = eligible_periods.index(current_period) if current_period in eligible_periods else 0
+        period, accepted = QInputDialog.getItem(
+            self, 'Saldar pedido', 'Mes de corte:', eligible_periods, default, False)
+        if not accepted:
+            return
+        period_start = date.fromisoformat(period + '-01')
+        month = self.repository.collection_reconciliation(as_of=period_start).get(share['receivable_id'])
+        if not month or month['current_cents'] <= 0:
+            self._show_error('La participación ya no tiene pendiente en ese mes. Actualiza el pedido.')
+            return
+        alias = next((item['alias'] for item in self.repository.list_all_instruments()
+                      if item['id'] == order['instrument_id']), 'Tarjeta')
+        question = (f"{people.get(user_id, user_id)} · {alias} · {period}\n"
+                    f"Pedido: {order['merchant']}\n"
+                    f"Abono a esta persona para el mes: {format_money(month['current_cents'])}\n\n"
+                    'Se conservan los saldos de las demás personas y de otros meses. ¿Continuar?')
+        if QMessageBox.question(self, 'Confirmar saldado del pedido', question,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            result = self.repository.record_order_period_settlement(
+                settlement_id=str(uuid4()), order_id=order_id, user_id=user_id, period=period,
+                bank_amount_cents=0, expected_people_cents=month['current_cents'], paid_at=date.today().isoformat())
+        except (ValueError, *DATABASE_ERRORS) as error:
+            self._show_error(self._safe_error(error))
+            return
+        self.data_changed.emit('all')
+        self._show_information(
+            f"Saldado {people.get(user_id, user_id)} · {period}. "
+            f"Abono a la persona: {format_money(result['person_amount_cents'])}."
+        )
+
     def _msi_dialog(self):
         identity = self._table_id(self.orders_table,8)
         order = self.repository.get_order(identity) if identity else None
@@ -3807,7 +4412,8 @@ class MainWindow(QMainWindow):
                     for offset in range(count.value()):
                         month_index = anchor.month-1+offset; year=anchor.year+month_index//12; month=month_index%12+1
                         dates.append(date(year,month,min(anchor.day,monthrange(year,month)[1])).isoformat())
-                    self.repository.link_order_to_msi(identity,tuple(dates))
+                    self.repository.link_order_to_msi(identity,tuple(dates),review_calendar=True,
+                        calendar_exception_reason=self._confirm_msi_calendar_exception(order['instrument_id'],order['ordered_at'],dates))
                 except (ValueError,*DATABASE_ERRORS) as exc:
                     error.setText(self._safe_error(exc)); save.setEnabled(True); return
                 dialog.accept(); self.data_changed.emit('msi')
@@ -3848,7 +4454,8 @@ class MainWindow(QMainWindow):
                 if row<0: error.setText('Selecciona una cuota.'); return
                 value,ok = QInputDialog.getText(dialog,'Guardar fecha de cuota','Fecha AAAA-MM-DD (se guarda al aceptar):',text=records[row]['due_date'] or '')
                 if not ok: return
-                try: self.repository.correct_installment_due_date(installment_id=records[row]['id'],due_date=value)
+                try: self.repository.correct_installment_due_date(installment_id=records[row]['id'],due_date=value,review_calendar=True,
+                    calendar_exception_reason=self._confirm_msi_calendar_exception(order['instrument_id'],order['ordered_at'],(value,)))
                 except (ValueError,*DATABASE_ERRORS) as exc: error.setText(self._safe_error(exc)); return
                 error.clear(); refresh(); self.data_changed.emit('msi')
                 feedback.setText('Fecha de cuota guardada.')
@@ -3869,6 +4476,24 @@ class MainWindow(QMainWindow):
             explanation = QLabel('Un ajuste de previsión no acredita dinero ni cambia repartos. Las devoluciones reales siguen registrándose con destino y estado en el pedido.')
             explanation.setWordWrap(True); body.addWidget(explanation); body.addWidget(error)
         dialog.exec()
+
+    def _manage_order_refunds(self):
+        order_id = self._table_id(self.orders_table, 8)
+        if not order_id:
+            return
+        from valenza.gui.pdf_import import RefundManagementDialog
+        RefundManagementDialog(self.repository, order_id, self).exec()
+        self._refresh_visible_data()
+
+    def _register_existing_order_refund(self):
+        order_id = self._table_id(self.orders_table, 8)
+        order = self.repository.get_order(order_id) if order_id else None
+        if not order or order['order_status'] != 'ACTIVE':
+            return
+        from valenza.gui.pdf_import import ExistingOrderRefundDialog
+        if ExistingOrderRefundDialog(self.repository, order, self).exec():
+            self._refresh_visible_data()
+            self._show_information('Devolución guardada con su estado, destino y reparto.')
 
     def _register_product_repurchase(self):
         order_id = self._table_id(self.orders_table, 8)
@@ -3919,6 +4544,60 @@ class MainWindow(QMainWindow):
         self._refresh_visible_data()
         self._show_information('Devolución acreditada.')
 
+    def _edit_order_date(self) -> None:
+        order_id = self._table_id(self.orders_table, 8)
+        order = self.repository.get_order(order_id) if order_id else None
+        if order is None or order['order_status'] != 'ACTIVE':
+            self._show_error('Selecciona un pedido activo para editar la fecha.')
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle('Editar fecha del pedido')
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel('Fecha de compra:'))
+        picker = QDateEdit(QDate.fromString(str(order['ordered_at']), 'yyyy-MM-dd'))
+        picker.setCalendarPopup(True)
+        picker.setDisplayFormat('dd/MM/yyyy')
+        picker.setAccessibleName('Fecha de compra')
+        layout.addWidget(picker)
+        note = QLabel('Los vencimientos de las mensualidades se conservan.')
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        buttons = QHBoxLayout()
+        save = QPushButton('Guardar fecha')
+        cancel = QPushButton('Cancelar')
+        save.clicked.connect(dialog.accept)
+        cancel.clicked.connect(dialog.reject)
+        buttons.addWidget(save)
+        buttons.addWidget(cancel)
+        layout.addLayout(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        try:
+            self.repository.update_order_date(order_id, picker.date().toString('yyyy-MM-dd'))
+        except (ValueError, *DATABASE_ERRORS) as error:
+            self._show_error(self._safe_error(error))
+            return
+        self.data_changed.emit('orders')
+        self._show_information('Fecha del pedido actualizada.')
+
+    def _edit_order_title(self):
+        from valenza.gui.order_names import choices
+        uid = self._table_id(self.orders_table, 8)
+        order = self.repository.get_order(uid) if uid else None
+        if not order:
+            return
+        names, _ = choices(self.repository)
+        options = list(dict.fromkeys([order['title'] or order['merchant'], *names]))
+        title, accepted = QInputDialog.getItem(self, 'Editar título', 'Elige o escribe el título del pedido', options, 0, True)
+        if accepted:
+            try:
+                self.repository.update_order_title(uid, title)
+            except (ValueError, *DATABASE_ERRORS) as error:
+                self._show_error(self._safe_error(error))
+                return
+            self.data_changed.emit('orders')
+            self._refresh_orders()
+
     def _edit_order_merchant(self) -> None:
         order_id = self._table_id(self.orders_table, 8)
         order = self.repository.get_order(order_id) if order_id else None
@@ -3958,7 +4637,10 @@ class MainWindow(QMainWindow):
             f"Comercio: {order['merchant']}\n"
             f"Fecha: {order['ordered_at']}\n"
             f"Cargo real: {format_money(int(order['charged_cents']))}\n"
-            f"Personas: {names}\n\n¿Anular este pedido?",
+            f"Personas: {names}\n\n"
+            "Se anularán también la compra original y las recompras vinculadas, si existen. "
+            "Sus reembolsos dejarán de afectar los saldos de la app; se conservará el historial. "
+            "Esto no cancela operaciones en el banco.\n\n¿Anular este pedido y sus operaciones vinculadas?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -3973,6 +4655,45 @@ class MainWindow(QMainWindow):
             return
         self.data_changed.emit("orders")
         self._show_information("Pedido anulado. Se conservaron su historial y auditoría.")
+
+    def _delete_selected_order(self) -> None:
+        rows = self.orders_table.selectionModel().selectedRows()
+        if not rows:
+            self._show_error("Selecciona un pedido para eliminarlo.")
+            return
+        order_id = self.orders_table.item(rows[0].row(), 8).text()
+        order = self.repository.get_order(order_id)
+        if order is None:
+            self._show_error("El pedido no existe.")
+            return
+        confirmation = QMessageBox.question(
+            self,
+            "Eliminar pedido definitivamente",
+            f"Pedido: {order['merchant']} · {order['ordered_at']}\n"
+            f"Cargo real: {format_money(int(order['charged_cents']))}\n"
+            f"Modalidad: {'MSI' if order['purchase_mode'] == 'MSI' else 'Contado'}\n\n"
+            "Se eliminarán de Valenza este pedido y sus recompras vinculadas, "
+            "el plan y las cuotas MSI, abonos, pagos bancarios, devoluciones "
+            "y la auditoría asociada. También se eliminarán pagos compartidos "
+            "aunque estuvieran aplicados a otros pedidos; sus saldos cambiarán.\n\n"
+            "Esto no cancela ni modifica operaciones en el banco o con proveedores, "
+            "y no elimina respaldos ni archivos exportados. No se puede deshacer.\n\n"
+            "¿Eliminar definitivamente este pedido?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if confirmation != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self.repository.delete_order(order_id)
+        except (ValueError, *DATABASE_ERRORS) as error:
+            self._show_error(self._safe_error(error))
+            return
+        self.data_changed.emit("orders")
+        self._show_information(
+            "El pedido y sus registros asociados se eliminaron de Valenza. "
+            "No se modificaron operaciones externas ni copias de seguridad."
+        )
 
     def _build_obsolete_order_compatibility_page(self) -> QWidget:
         self.repository.ensure_demo_catalog()
@@ -4357,9 +5078,75 @@ class MainWindow(QMainWindow):
                                 for a in self._read_order_allocations())
         return original, charged, allocations
 
+    def _guide_manual(self):
+        from valenza.gui.order_guidance import split_issue
+        hint = self.manual_hint.set_hint
+        table = self.manual_concepts
+        if not table.rowCount():
+            return hint('Agrega un concepto para empezar.', self.add_concept_button)
+        if not self.order_merchant.text().strip():
+            return hint('Escribe el nombre del comercio.', self.order_merchant)
+        if self.order_instrument.currentData() is None:
+            return hint('Elige la cuenta o tarjeta con la que pagaste.', self.order_instrument)
+        for row in range(table.rowCount()):
+            control = table.cellWidget(row, 2)
+            if control is None:
+                return
+            control._split_status()
+            prefix = f'Fila {row + 1}. '
+            if not table.item(row, 0).text().strip():
+                return hint(prefix+'Escribe qué compraste.', table, (row, 0))
+            try:
+                amount = self._parse_mxn_to_cents(table.item(row, 1).text())
+            except ValueError as error:
+                return hint(prefix+str(error), table, (row, 1))
+            if not amount:
+                return hint(prefix+'Escribe un importe mayor que cero en pesos.', table, (row, 1))
+            try:
+                issue = split_issue(amount, control.shares())
+            except ValueError as error:
+                issue = str(error)
+            if issue:
+                return hint(prefix+issue, table, (row, 2))
+        dates = [(self.order_date, 'la fecha de compra')]
+        if self.order_purchase_mode.currentData() == 'MSI' and not self.manual_edit_id:
+            dates.append((self.order_first_due_date, 'el primer vencimiento'))
+            try:
+                self._order_input_cents(self.order_interest, 'Intereses', allow_empty=True)
+            except ValueError:
+                return hint('Revisa los intereses del plan.', self.order_interest)
+        for field, label in dates:
+            try:
+                date.fromisoformat(field.text().strip())
+            except ValueError:
+                return hint('Revisa '+label+' (AAAA-MM-DD).', field)
+        try:
+            original, charged, _ = self._order_total_inputs()
+        except ValueError as error:
+            message = str(error) if self.order_charged.text().strip() else 'Escribe el cargo real o pulsa «Sin descuento» si pagaste el total.'
+            return hint(message, self.order_charged)
+        if charged > original:
+            return hint('El cargo supera la suma de los conceptos. Revisa el importe.', self.order_charged)
+        if self.order_purchase_mode.currentData() == 'MSI' and not charged:
+            return hint('El cargo de una compra a meses debe ser mayor que cero.', self.order_charged)
+        if not self.save_order_button.isEnabled():
+            return hint('Revisa las personas y el reparto en el resumen.', self.manual_review_button)
+        hint('Total '+format_money(original)+' · Cargo real '+format_money(charged))
+
     def _update_order_preview(self) -> None:
+        self._calculate_order_preview()
+        if hasattr(self, 'manual_hint') and hasattr(self, 'manual_review_button'):
+            self._guide_manual()
+            if self.manual_concepts.rowCount() or self.manual_dialog.isVisible():
+                if self.manual_hint.target is not None:
+                    self.save_order_button.setEnabled(False)
+
+    def _calculate_order_preview(self) -> None:
         if not hasattr(self, "order_summary"):
             return
+        if hasattr(self, 'copy_charge'):
+            self.copy_charge.setVisible(not self.manual_edit_id)
+            self.copy_charge.setEnabled(self.order_original.text().strip() not in ('', '0', '0.00') and not self.manual_edit_id)
         try:
             original, charged, allocations = self._order_total_inputs()
         except ValueError:
@@ -4455,6 +5242,60 @@ class MainWindow(QMainWindow):
             )
         return tuple(allocations)
 
+    def _suggest_order_due(self,*_,force=False):
+        if self.order_purchase_mode.currentData()!='MSI':return
+        if getattr(self,'manual_edit_id',None):return
+        if not force and getattr(self,'_msi_due_manual',False):return
+        if not force and self.order_first_due_date.text().strip() and self.order_first_due_date.text().strip()!=getattr(self,'_last_suggested_due',None):return
+        from valenza.persistence.bank_periods import normal_due
+        due=normal_due(self.repository.database.connection,self.order_instrument.currentData(),self.order_date.text().strip())
+        if due:
+            self._msi_due_manual=False
+            self._last_suggested_due=due
+            self.order_first_due_date.setText(due)
+            self.order_first_due_date.setToolTip('Propuesta según corte y vencimiento; puedes corregirla según tu estado de cuenta.')
+
+    def _review_order_calendar(self, *_):
+        if not hasattr(self, 'order_calendar_notice'):
+            return
+        self.order_calendar_notice.clear()
+        if self.order_purchase_mode.currentData() != 'MSI':
+            return
+        try:
+            from valenza.persistence.msi_date_review import calendar_conflicts
+            problems = calendar_conflicts(self.repository,self.order_instrument.currentData(),
+                self.order_date.text().strip(),(self.order_first_due_date.text().strip(),))
+            if problems:
+                self.order_calendar_notice.setText(self.order_instrument.currentText() + ': '
+                    + '; '.join(p['reason'] for p in problems)
+                    + '. La fecha manual se conserva. Guardar requerirá confirmar una excepción y su motivo.')
+            elif self.order_first_due_date.text().strip() and self.order_instrument.currentData():
+                exists = self.repository.database.connection.execute(
+                    'SELECT 1 FROM instrument_calendar WHERE instrument_id=? AND effective_from<=? '
+                    'AND (effective_to IS NULL OR effective_to>?)',
+                    (self.order_instrument.currentData(),self.order_first_due_date.text().strip(),self.order_first_due_date.text().strip())).fetchone()
+                if not exists:
+                    self.order_calendar_notice.setText('No hay calendario registrado para contrastar esta fecha. Confírmala con el banco; no se calculará otra fecha automáticamente.')
+        except (ValueError, TypeError):
+            pass
+
+    def _confirm_msi_calendar_exception(self, instrument_id, purchased_at, dates):
+        from valenza.persistence.msi_date_review import calendar_conflicts
+        problems = calendar_conflicts(self.repository,instrument_id,purchased_at,dates)
+        if not problems:
+            return None
+        message = '\n'.join(p['date'] + ': ' + p['reason'] for p in problems)
+        if QMessageBox.question(self, 'Revisar fechas MSI', message
+                + '\n¿Confirmas que las fechas manuales son correctas según el banco? Se conservará una excepción auditada.',
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            raise ValueError('No se guardó el plan. Revisa la fecha de la tarjeta seleccionada.')
+        reason, accepted = QInputDialog.getText(self, 'Motivo de excepción de calendario',
+            'Indica por qué es válida esta fecha para la tarjeta seleccionada:')
+        if not accepted or not reason.strip():
+            raise ValueError('La excepción requiere un motivo; no se guardó el plan.')
+        return reason.strip()
+
     def _save_order(self) -> None:
         if getattr(self, '_order_save_in_progress', False):
             return
@@ -4513,9 +5354,12 @@ class MainWindow(QMainWindow):
                 concepts = [dict(c, amount_cents=c['amount_cents'] * multiplier,
                                  allocations={p: v * multiplier for p, v in c['allocations'].items()})
                             for c in concepts]
+            exception_reason = (self._confirm_msi_calendar_exception(str(instrument_widget.currentData()),
+                date_widget.text().strip(),financing_specs) if financing_specs else None)
             self.repository.create_order(
                 order_id=str(uuid4()),
                 ordered_at=date_widget.text().strip(),
+                title=self.order_title.currentText().strip() or self.order_title.itemText(0),
                 merchant=merchant_widget.text().strip()
                 or getattr(self, "purchase_merchant", QLineEdit()).text().strip(),
                 instrument_id=str(instrument_widget.currentData()),
@@ -4527,6 +5371,7 @@ class MainWindow(QMainWindow):
                 financing_specs=financing_specs,
                 interest_cents=interest_cents,
                 concepts=concepts,
+                review_calendar=True, calendar_exception_reason=exception_reason,
             )
         except (ValueError, *DATABASE_ERRORS) as error:
             self._show_error(self._safe_error(error))
@@ -4554,7 +5399,11 @@ class MainWindow(QMainWindow):
                        self.order_charged, self.order_purchase_mode, self.order_installments,
                        self.order_first_due_date, self.order_interest):
             widget.setEnabled(True)
+        self.order_title.setCurrentIndex(-1)
+        self.merchant_picker.setCurrentIndex(-1)
+        self.merchant_picker.setEnabled(True)
         self.order_merchant.clear()
+        self.order_date.setText(date.today().isoformat())
         self.order_original.clear()
         self.order_charged.clear()
         self.order_discount.setText("Por confirmar")
@@ -4563,6 +5412,7 @@ class MainWindow(QMainWindow):
         self.order_purchase_mode.setCurrentIndex(0)
         self.order_amount_basis.setCurrentIndex(0)
         self.order_first_due_date.clear()
+        self._msi_due_manual=False
         self.order_interest.clear()
 
     def _toggle_msi_fields(self) -> None:
@@ -4578,17 +5428,47 @@ class MainWindow(QMainWindow):
             self.order_installments,
             self.order_first_due_date,
             self.order_interest,
+            self.order_suggest_due,
         ):
             widget.setEnabled(visible)
             widget.setVisible(visible)
         for label in getattr(self, "order_msi_labels", ()):
-            label.setVisible(visible)
+            if label is not None:label.setVisible(visible)
         self._update_order_preview()
+
+    def _clear_order_filters(self):
+        controls=(self.order_search,self.order_filter,self.order_person_filter,self.order_card_filter,
+                  self.order_month_filter,self.order_paid_filter)
+        blockers=[QSignalBlocker(c) for c in controls]
+        self.order_search.clear()
+        for control in controls[1:]:control.setCurrentIndex(0)
+        del blockers
+        self._refresh_orders()
 
     def _refresh_orders(self) -> None:
         if not hasattr(self, "orders_table"):
             return
         selected_id = self._table_id(self.orders_table, 8)
+        from valenza.gui.order_months import payment_months
+        orders=self.repository.list_orders('ALL')
+        months={o['id']:payment_months(self.repository,o) for o in orders}
+        for control,label,options in [
+            (self.order_person_filter,'Todas',[(p['name'],p['id']) for p in self.repository.list_people()]),
+            (self.order_card_filter,'Todas',[(i['alias'],i['id']) for i in self.repository.list_all_instruments()]),
+            (self.order_month_filter,'Todos los meses',[(period_label(m),m) for m in sorted({m for values in months.values() for m in values},reverse=True)])]:
+            old=control.currentData()
+            with QSignalBlocker(control):
+                control.clear();control.addItem(label,None)
+                for caption,value in options:control.addItem(caption,value)
+                index=control.findData(old);control.setCurrentIndex(max(0,index))
+        all_shares=self.repository.list_collection_items()
+        order_period=self.order_month_filter.currentData() or self._forecast_date().strftime('%Y-%m')
+        monthly=self.repository.collection_monthly_summaries(as_of=date.fromisoformat(order_period+'-01'))
+        from valenza.gui.personal_payment import personal_payment,payment_text
+        personal=personal_payment(self.repository,date.fromisoformat(order_period+'-01'))
+        owner_net={r['order_id']:(None if any(e['bucket']=='undated' and e['net_cents'] for e in r['entries']) else
+                   sum(e['net_cents'] for e in r['entries'] if e['bucket']=='current'))
+                   for g in personal['groups'] for r in g['rows'] if r.get('order_id')}
         blocker = QSignalBlocker(self.orders_table)
         self.orders_table.setRowCount(0)
         participations = {}
@@ -4602,21 +5482,45 @@ class MainWindow(QMainWindow):
             str(self.order_filter.currentData())
             if hasattr(self, "order_filter") else "ACTIVE"
         )
-        for order in self.repository.list_orders(status):
+        query=self.order_search.text().strip().casefold() if hasattr(self,'order_search') else ''
+        ordered = sorted(self.repository.list_orders(status),
+                         key=lambda order: (order['ordered_at'], order['id']),
+                         reverse=self.order_sort.currentData() != 'DATE_ASC')
+        for order in ordered:
+            if query:
+                detail=self.repository.get_order(order['id'])
+                evidence=detail.get('import_evidence') or {}
+                searchable=' '.join([order['title'],str(order.get('merchant','')),str(order['id']),str(evidence.get('number','')),
+                    ' '.join(str(p.get('description','')) for p in evidence.get('products',[])),
+                    ' '.join(str(p.get('description','')) for p in (detail.get('manual_concepts') or []))]).casefold()
+                if not all(term in searchable for term in query.split()):continue
+            shares=[s for s in all_shares if s.get('order_id')==order['id']]
+            remaining=sum(max(0,s['remaining_cents']-(order['discount_cents'] if s['participant_role']=='PERSONAL' else 0)) for s in shares)
+            paid=bool(shares) and remaining==0
+            if self.order_person_filter.currentData() and not any(s['user_id']==self.order_person_filter.currentData() for s in shares):continue
+            if self.order_card_filter.currentData() and order['instrument_id']!=self.order_card_filter.currentData():continue
+            if self.order_month_filter.currentData() and self.order_month_filter.currentData() not in months[order['id']]:continue
+            if self.order_paid_filter.currentData()=='PAID' and not paid:continue
+            if self.order_paid_filter.currentData()=='PENDING' and (paid or order['order_status']=='CANCELLED'):continue
             row = self.orders_table.rowCount()
             self.orders_table.insertRow(row)
             current = participations.get(order['id'], [order['owner_cents'],
                 order['total_to_recover_cents'] - order['owner_cents']]) if order['order_status'] == 'ACTIVE' else [0, 0]
             values = (
-                order["merchant"],
+                order["title"] or order["merchant"],
                 order["ordered_at"],
                 format_money(order["original_cents"]),
                 format_money(order["charged_cents"]),
                 format_money(order["discount_cents"]),
                 format_money(current[0]),
                 format_money(current[1]),
-                "Anulado" if order["order_status"] == "CANCELLED" else "Activo",
+                "Anulado" if order["order_status"] == "CANCELLED" else 'Pagado' if paid else 'Pendiente',
                 order["id"],
+                ' · '.join('Cuota '+str(i['number'])+'/'+str(len(self.repository.get_order(order['id'])['installments']))+' · '+format_money(i['principal_cents']+i['interest_cents'])
+                    for i in self.repository.get_order(order['id']).get('installments',[]) if i['due_date'] and installment_cut(self.repository.database.connection,order['id'],i['due_date'])[:7]==order_period) or ('Sin cuota este mes' if order['purchase_mode']=='MSI' else 'Contado'),
+                format_money(sum(max(0,s['remaining_cents']) for s in shares if s['participant_role']=='FAMILY')),
+                ' · '.join(s['user_name']+(' · pago neto: '+payment_text(owner_net.get(order['id'])) if s['participant_role']=='PERSONAL' else
+                    ': '+format_money(monthly[s['receivable_id']]['current_cents'])) for s in shares),
             )
             for column, value in enumerate(values):
                 item = QTableWidgetItem(str(value))
@@ -4627,15 +5531,58 @@ class MainWindow(QMainWindow):
             if str(order["id"]) == selected_id:
                 self.orders_table.selectRow(row)
         blocker.unblock()
+        self.orders_overview.period = period_label(order_period)
+        self.orders_overview.merchants = {o['id']: o['merchant'] for o in ordered if o['title']}
+        self.orders_overview.set_rows([[self.orders_table.item(row,col).text() for col in range(12)] for row in range(self.orders_table.rowCount())])
+        count = self.orders_table.rowCount()
+        caption = '1 pedido' if count == 1 else f'{count} pedidos'
+        if count:
+            message = f'{caption} · {self.order_sort.currentText().lower()} · Importes de {period_label(order_period)}'
+        elif query or any(box.currentIndex() > 0 for box in (self.order_filter, self.order_person_filter,
+                self.order_card_filter, self.order_month_filter, self.order_paid_filter)):
+            message = 'Sin coincidencias. Prueba con otro nombre o pulsa «Limpiar filtros».'
+        else:
+            message = 'Aún no hay pedidos activos. Usa «Nuevo gasto» o importa un comprobante en PDF.'
+        active_filters = [box.currentText() for box in (self.order_person_filter, self.order_card_filter,
+            self.order_month_filter, self.order_paid_filter) if box.currentData()]
+        self.order_filter_toggle.setText(f'Filtros ({len(active_filters)})' if active_filters else 'Filtros')
+        if active_filters:
+            message += '\nFiltrado por ' + ' · '.join(active_filters)
+        self.order_results_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.order_results_label.setText(message)
         self.orders_empty_notice.setText('No hay pedidos en este filtro. Cambia el filtro, registra un gasto o importa un comprobante.')
+        if orders and not self.orders_table.rowCount():
+            self.orders_empty_notice.setText('No hay coincidencias. Prueba otra palabra o usa Limpiar filtros para volver a todos tus pedidos.')
         self.orders_empty_notice.setVisible(self.orders_table.rowCount() == 0)
         self._show_order_detail()
         self._reflow_orders()
 
-    def _reflow_orders(self):
-        if not hasattr(self, 'order_action_groups'):
+    def _select_overview_order(self,identity):
+        for row in range(self.orders_table.rowCount()):
+            if self.orders_table.item(row,8).text()==identity:
+                self.orders_table.selectRow(row)
+                self._open_order_detail()
+                break
+
+    def _open_order_detail(self):
+        if not self.orders_table.selectionModel().selectedRows():
             return
-        width = self.orders_scroll.viewport().width()
+        self._show_order_detail()
+        self._update_action_states()
+        self.order_actions_toggle.setChecked(False)
+        self.order_detail_scroll.verticalScrollBar().setValue(0)
+        screen = self.screen().availableGeometry()
+        self.order_detail_dialog.resize(min(900, screen.width() - 40), min(640, screen.height() - 80))
+        self.order_detail_dialog.show()
+        self._reflow_orders()
+        self.order_detail_dialog.raise_()
+        self.order_detail_dialog.activateWindow()
+        self.edit_concepts_button.setFocus()
+
+    def _reflow_orders(self):
+        if not hasattr(self, 'order_action_groups') or not hasattr(self, 'order_detail_scroll'):
+            return
+        width = self.order_detail_scroll.viewport().width()
         columns = 4 if width >= 1200 else 2 if width >= 760 else 1
         for index, group in enumerate(self.order_action_groups):
             self.order_actions_grid.removeWidget(group)
@@ -4678,9 +5625,13 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _parse_mxn_to_cents(value: str) -> int:
-        text = value.strip()
+        text = value.strip().removeprefix('$').strip().removesuffix('MXN').strip()
         if not text:
             raise ValueError("El precio unitario es obligatorio.")
+        if ',' in text and not re.fullmatch(r'[0-9]{1,3}(?:,[0-9]{3})+(?:[.][0-9]{1,2})?', text):
+            raise ValueError('Usa punto para los centavos y coma solo para miles. Ejemplo 1,250.50.')
+        if not re.fullmatch(r'-?(?:[0-9]+(?:[.][0-9]*)?|[.][0-9]+)', text.replace(',', '')):
+            raise ValueError('Usa un importe en pesos, por ejemplo 125.50.')
         try:
             amount = Decimal(text.replace(",", ""))
         except InvalidOperation as error:
@@ -4689,9 +5640,12 @@ class MainWindow(QMainWindow):
             raise ValueError("El precio unitario no puede ser negativo.")
         if amount.as_tuple().exponent < -2:
             raise ValueError("El precio unitario solo admite hasta dos decimales.")
-        return int((amount * Decimal("100")).quantize(
-            Decimal("1"), rounding=ROUND_HALF_UP
-        ))
+        try:
+            return int((amount * Decimal("100")).quantize(
+                Decimal("1"), rounding=ROUND_HALF_UP
+            ))
+        except InvalidOperation as error:
+            raise ValueError('El importe es demasiado grande. Revisa los dígitos.') from error
 
     @staticmethod
     def _selected_row(table: QTableWidget) -> int | None:
@@ -5021,6 +5975,7 @@ class MainWindow(QMainWindow):
         if person is not None:
             self.person_name.setText(str(person["name"]))
             self.person_owner.setChecked(bool(person["is_owner"]))
+            self._update_action_states()
 
     def _create_person(self) -> None:
         if self.repository is None:
@@ -5107,6 +6062,8 @@ class MainWindow(QMainWindow):
         self.people_table.clearSelection()
         self.person_name.clear()
         self.person_owner.setChecked(False)
+        self._update_action_states()
+        self.person_name.setFocus()
 
     @staticmethod
     def _person_error(error: Exception) -> str:
@@ -5138,7 +6095,7 @@ class MainWindow(QMainWindow):
             destination = {
                 'Pedidos': 'Pedidos: selecciona el comercio para ver su detalle.',
                 'Cobros': 'Cobros: consulta el abono en Ver historial.',
-                'Tarjetas': 'Tarjetas: selecciona la cuenta; pagos en Pagos reales e historial, cuentas en Administración bancaria y consultas en Ver historial de consultas.',
+                'Tarjetas': 'Tarjetas → Historial y pagos manuales.',
                 'Suscripciones': 'Suscripciones: selecciona el servicio para consultar sus datos.',
                 'Usuarios': 'Usuarios: selecciona la persona en la lista.',
                 'Configuración': 'Configuración: consulta Mostrar resultados.',
@@ -5151,7 +6108,10 @@ class MainWindow(QMainWindow):
     def _make_dashboard(self) -> QWidget:
         page = QWidget()
         page.setObjectName('valenzaHome')
-        page.setStyleSheet(HOME_STYLE)
+        page.setStyleSheet(HOME_STYLE + """
+            QWidget#valenzaHome QPushButton { min-height: 22px; padding: 3px 9px; }
+            QWidget#valenzaHome QFrame#summaryCard { border-radius: 12px; }
+        """)
         outer = QVBoxLayout(page)
         outer.setContentsMargins(0, 0, 0, 0)
         scroll = QScrollArea()
@@ -5186,18 +6146,26 @@ class MainWindow(QMainWindow):
         header.addWidget(self.dashboard_period)
         self.dashboard_period.hide()
         self.dashboard_period_picker = self._make_period_picker()
-        self.dashboard_period_picker.setAccessibleName('Mes de compromisos y programación en Inicio; no filtra los saldos actuales')
-        self.dashboard_period_picker.setToolTip('Mes de compromisos y programación. Los saldos actuales y acumulados no se filtran por este selector.')
+        self.dashboard_period_picker.setAccessibleName('Mes de corte')
+        self.dashboard_period_picker.setToolTip('Elige el mes en que cierra la tarjeta. Las compras posteriores al corte pasan al siguiente mes.')
         period_control = QWidget()
         period_layout = QVBoxLayout(period_control)
         period_layout.setContentsMargins(0,0,0,0)
         period_layout.setSpacing(0)
-        period_caption = QLabel('Mes de compromisos')
+        period_caption = QLabel('Mes de corte')
         period_caption.setObjectName('secondaryText')
         period_caption.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Preferred)
         period_caption.setBuddy(self.dashboard_period_picker)
         period_layout.addWidget(period_caption)
-        period_layout.addWidget(self.dashboard_period_picker)
+        month_row=QHBoxLayout()
+        for caption,step in [('‹',-1),('›',1)]:
+            button=QPushButton(caption);button.setFixedWidth(30)
+            button.setAccessibleName('Mes anterior' if step<0 else 'Mes siguiente')
+            button.clicked.connect(lambda _,s=step:self.dashboard_period_picker.setDate(self.dashboard_period_picker.date().addMonths(s)))
+            if step<0:month_row.addWidget(button)
+            else:next_month=button
+        month_row.addWidget(self.dashboard_period_picker);month_row.addWidget(next_month)
+        period_layout.addLayout(month_row)
         header.addWidget(period_control)
         self.dashboard_heading.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
         self.dashboard_header_actions = QWidget()
@@ -5209,14 +6177,26 @@ class MainWindow(QMainWindow):
         access_layout.addWidget(self.prepare_payment_button)
         for caption, destination in [('Pedidos', 'Pedidos'), ('Cobros', 'Cobros'), ('Tarjetas', 'Tarjetas')]:
             button = QPushButton(caption)
-            button.clicked.connect(lambda checked=False, name=destination: self._show_page(self.PAGES.index(name)))
+            if destination == 'Cobros' and self.repository:
+                from valenza.gui.quick_tasks import open_collections
+                button.clicked.connect(lambda: open_collections(self, self.dashboard_card_picker.currentData()))
+            else:
+                button.clicked.connect(lambda checked=False, name=destination: self._show_page(self.PAGES.index(name)))
             access_layout.addWidget(button)
         self.dashboard_header_grid.addWidget(self.dashboard_heading, 0, 0)
         self.dashboard_header_grid.addWidget(self.dashboard_header_actions, 0, 1)
-        self.dashboard_scope_note = QLabel('Mes seleccionado: compromisos, calendario y gráfica mensual. Los pendientes totales, descuentos y resultado son actuales o acumulados; no son saldos históricos del mes.')
+        self.dashboard_scope_note = QLabel('Mes seleccionado: corte bancario y calendario. Ahorro por descuentos: completo, una sola vez en el corte de la compra. Mi parte pendiente es el saldo neto actual de todos los meses, con descuentos, devoluciones acreditadas y abonos.')
         self.dashboard_scope_note.setWordWrap(True)
         self.dashboard_scope_note.setObjectName('secondaryText')
         layout.addWidget(self.dashboard_scope_note)
+        from valenza.gui.home_compact import CompactBankMonthView
+        self.dashboard_bank_payments=CompactBankMonthView()
+        self.dashboard_bank_payments.changed.connect(lambda:self.data_changed.emit('cards'))
+        self.dashboard_bank_payments.query_requested.connect(self._go_monthly_bank_query)
+        self.dashboard_bank_payments.pay_month_requested.connect(self._settle_dashboard_month)
+        from valenza.gui.quick_tasks import open_collections
+        self.dashboard_bank_payments.collect_requested.connect(lambda card: open_collections(self, card))
+        layout.addWidget(self.dashboard_bank_payments)
         banner = QLabel(
             "MODO DEMOSTRACIÓN · Los importes son sintéticos y no se guardan."
             if self.repository is None else
@@ -5231,12 +6211,17 @@ class MainWindow(QMainWindow):
         cards = QGridLayout()
         self.dashboard_indicator_grid = cards
         self.dashboard_personal = self._make_card("Mi parte pendiente", "")
+        self.dashboard_personal.setToolTip('Mi parte real de las compras, menos descuentos, devoluciones acreditadas y mis abonos. Incluye todos los meses de la tarjeta seleccionada.')
         self.dashboard_receivables = self._make_card("Cobros familiares pendientes", "")
         self.dashboard_debt = self._make_card("Compromisos del mes · tarjetas", "")
         self.dashboard_debt.setObjectName('monthCommitments')
         self.dashboard_debt.layout().itemAt(0).widget().setText('Compromisos del mes · tarjetas')
-        self.dashboard_debt.setToolTip('Deuda pendiente menos MSI futuros, cuotas anteriores y cuotas sin fecha, con mínimo cero por tarjeta. Los pagos bancarios ya están descontados.')
-        self.dashboard_discount = self._make_card("Descuentos personales", "")
+        self.dashboard_debt.setToolTip('Suma de las partes pendientes en Cobros, incluida la tuya antes de descuentos. Las cuotas MSI ya están incluidas.')
+        self.dashboard_discount = self._make_card("Descuentos de compras del mes", "")
+        self.dashboard_discount_month = QLabel()
+        self.dashboard_discount_month.setObjectName('secondaryText')
+        self.dashboard_discount_month.setWordWrap(True)
+        self.dashboard_discount.layout().addWidget(self.dashboard_discount_month)
         self.dashboard_msi = self._make_card('Deuda total pendiente', '')
         for widget, kind, color in ((self.dashboard_personal, 'people', '#cc785c'),
                                      (self.dashboard_receivables, 'people', '#8ca99a'),
@@ -5253,10 +6238,10 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.dashboard_debt)
         cards.addWidget(self.dashboard_personal, 0, 0)
         cards.addWidget(self.dashboard_receivables, 0, 1)
-        cards.addWidget(self.dashboard_msi, 0, 2)
-        cards.addWidget(self.dashboard_discount, 0, 3)
+        self.dashboard_msi.hide()
+        cards.addWidget(self.dashboard_discount, 0, 2)
         layout.addLayout(cards)
-        self.dashboard_balance_scope = QLabel('Saldos actuales: mi parte, cobros familiares y deuda total. Acumulados de pedidos activos: descuentos y resultado personal previsto.')
+        self.dashboard_balance_scope = QLabel('Mi parte pendiente: saldo neto actual. Ahorro por descuentos: completo en el corte de la compra. Las devoluciones acreditadas y los descuentos se aplican una sola vez.')
         self.dashboard_balance_scope.setWordWrap(True)
         self.dashboard_balance_scope.setObjectName('secondaryText')
         layout.addWidget(self.dashboard_balance_scope)
@@ -5266,7 +6251,7 @@ class MainWindow(QMainWindow):
         summary_layout = QVBoxLayout(self.dashboard_summary_details)
         summary_layout.setContentsMargins(0, 0, 0, 0)
         summary_layout.addWidget(self.dashboard_monthly_installments)
-        self.dashboard_discount.setToolTip("Ahorro acumulado del propietario en pedidos activos; ya considerado en el costo efectivo. No es dinero cobrado.")
+        self.dashboard_discount.setToolTip('Ahorro completo de las compras del corte seleccionado, una sola vez también en MSI. Ya incluido en el cargo bancario.')
         self.dashboard_credit = QLabel()
         layout.addWidget(self.dashboard_credit)
         self.dashboard_unclassified = QLabel()
@@ -5292,6 +6277,23 @@ class MainWindow(QMainWindow):
         principal_row.addWidget(principal_amount, 1)
         principal_row.addWidget(self.dashboard_summary_toggle)
         self.dashboard_debt.layout().addLayout(principal_row)
+        self.dashboard_card_picker = QComboBox()
+        self.dashboard_card_picker.setAccessibleName('Tarjeta de compromisos del mes')
+        self.dashboard_card_picker.setToolTip('Solo filtra compromisos y su desglose. Los indicadores globales conservan todas las tarjetas.')
+        self.dashboard_card_picker.setMaximumWidth(240)
+        self.dashboard_card_picker.setFixedHeight(26)
+        self.dashboard_card_picker.setStyleSheet('QComboBox { min-height: 0px; padding: 1px 6px; }')
+        self.dashboard_card_picker.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.dashboard_card_picker.setMinimumContentsLength(14)
+        self.dashboard_card_picker.addItem('Todas mis tarjetas', None)
+        self.dashboard_card_picker.setEnabled(self.repository is not None)
+        self.dashboard_card_picker.currentIndexChanged.connect(self._refresh_dashboard)
+        commitment_caption = self.dashboard_debt.layout().itemAt(0).widget()
+        self.dashboard_debt.layout().removeWidget(commitment_caption)
+        commitment_header = QHBoxLayout()
+        commitment_header.addWidget(commitment_caption, 1)
+        commitment_header.addWidget(self.dashboard_card_picker)
+        self.dashboard_debt.layout().insertLayout(0, commitment_header)
         self.dashboard_debt.layout().setContentsMargins(6, 4, 6, 4)
         period_note = QLabel('Periodo actual · según fechas capturadas; no es la deuda total de todos los meses.')
         self.dashboard_period_note = period_note
@@ -5304,7 +6306,7 @@ class MainWindow(QMainWindow):
         self.dashboard_debt.layout().addWidget(self.dashboard_month_accounts)
         self.dashboard_summary_details.hide()
         layout.addWidget(self.dashboard_summary_details)
-        self.dashboard_privacy = QPushButton('👁 Mostrar importes')
+        self.dashboard_privacy = QPushButton('Mostrar mis importes')
         self.dashboard_privacy.setCheckable(True)
         self.dashboard_privacy.setAccessibleName('Mostrar importes personales')
         self.dashboard_privacy.toggled.connect(self._toggle_personal_privacy)
@@ -5394,22 +6396,42 @@ class MainWindow(QMainWindow):
         self.dashboard_person_header = person_actions
         self.dashboard_person_section = QWidget()
         person_layout = QVBoxLayout(self.dashboard_person_section)
+        person_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         person_layout.setContentsMargins(0, 0, 0, 0)
-        person_title = QLabel('Deuda total por persona · MXN')
+        person_title = QLabel('Cuentas familiares · mes seleccionado')
         person_title.setObjectName('sectionTitle')
         person_actions.addWidget(person_title, 0, 0)
         details = QPushButton('Ver desglose')
         self.dashboard_person_toggle = details
         details.setCheckable(True)
-        self.dashboard_person_pdf = QPushButton('Generar PDF')
-        self.dashboard_person_pdf.clicked.connect(lambda:self._export_family_pdf(self._table_id(self.dashboard_people,5)))
-        person_actions.addWidget(details, 0, 1); person_actions.addWidget(self.dashboard_person_pdf, 0, 2)
+        self.pdf_person = QComboBox()
+        self.pdf_person.setObjectName('pdfPerson')
+        self.pdf_person.setAccessibleName('Persona para el PDF individual')
+        self.pdf_person.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.pdf_person.setMinimumContentsLength(6)
+        self.pdf_person.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.pdf_person.currentIndexChanged.connect(self._update_pdf_recipient)
+        person_actions.addWidget(self.pdf_person, 3, 0)
+        person_actions.setColumnStretch(0, 1)
+        self.dashboard_person_pdf = QPushButton('PDF individual')
+        self.dashboard_person_pdf.setToolTip('Estado de la persona seleccionada con sus gastos de todas las tarjetas.')
+        self.general_pdf = QPushButton('PDF general')
+        self.general_pdf.setToolTip('Incluye a todas las personas del mes y la tarjeta elegidos. Contiene datos de todos.')
+        self.general_pdf.clicked.connect(lambda: self._monthly_spending(export=True))
+        self.spending_button = QPushButton('Gráfica de gastos')
+        self.spending_button.clicked.connect(lambda: self._monthly_spending())
+        person_actions.addWidget(self.general_pdf, 1, 1, Qt.AlignmentFlag.AlignLeft)
+        person_actions.addWidget(self.spending_button, 2, 0, 1, 2, Qt.AlignmentFlag.AlignLeft)
+        self.dashboard_person_pdf.clicked.connect(lambda:self._export_family_pdf(self.pdf_person.currentData()))
+        person_actions.addWidget(details, 1, 0, Qt.AlignmentFlag.AlignLeft)
+        person_actions.addWidget(self.dashboard_person_pdf, 3, 1, Qt.AlignmentFlag.AlignLeft)
         person_layout.addLayout(person_actions)
         self.dashboard_people = QTableWidget(0,6)
-        self.dashboard_people.setHorizontalHeaderLabels(['Persona','Pendiente','Abonado','Suscr. prev.','MSI por fecha','ID'])
+        self.dashboard_people.setHorizontalHeaderLabels(['Persona','Falta este mes','Abonado','Anteriores','Futuros','ID'])
         self.dashboard_people.setColumnHidden(5,True)
         self.dashboard_people.setColumnHidden(3,True)
         self.dashboard_people.setColumnHidden(4,True)
+        self.dashboard_people.setColumnHidden(3,False)
         self.dashboard_people.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.dashboard_people.setAlternatingRowColors(True)
         self.dashboard_people.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
@@ -5426,6 +6448,10 @@ class MainWindow(QMainWindow):
         self.dashboard_people.setToolTip('MSI: V = meses vencidos, M = mes seleccionado, F = meses futuros. Ya incluidos en el pendiente; no se suman otra vez. Suscripción prevista todavía no crea deuda.')
         self.dashboard_people.itemSelectionChanged.connect(self._show_person_statement)
         person_layout.addWidget(self.dashboard_people)
+        from valenza.gui.home_compact import PeopleRows
+        self.dashboard_people_rows = PeopleRows(self.dashboard_people, details)
+        person_layout.addWidget(self.dashboard_people_rows)
+        self.dashboard_people.hide()
         self.dashboard_people_total = QLabel(); self.dashboard_people_total.setWordWrap(True)
         person_layout.addWidget(self.dashboard_people_total)
         self.dashboard_person_details = HomePeopleBreakdown()
@@ -5456,7 +6482,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.dashboard_movements)
         layout.addStretch()
         for button in page.findChildren(QPushButton):
-            if button is self.dashboard_privacy:
+            if button is self.dashboard_privacy or button.text() in ('‹','›'):
                 continue
             label = button.text()
             icon = ('calendar' if 'calendario' in label else 'people' if label in ('Cobros', 'Ver desglose')
@@ -5472,10 +6498,55 @@ class MainWindow(QMainWindow):
             table.verticalHeader().setDefaultSectionSize(max(28, table.fontMetrics().height() + 12))
             table.setWordWrap(False)
         self.dashboard_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        layout.removeItem(self.dashboard_tables_grid)
+        layout.insertLayout(layout.indexOf(self.dashboard_bank_payments)+1,self.dashboard_tables_grid)
+        layout.removeWidget(self.dashboard_bank_payments)
+        self.dashboard_tables_grid.addWidget(self.dashboard_bank_payments, 0, 0)
+        layout.removeItem(self.dashboard_indicator_grid)
+        layout.insertLayout(1, self.dashboard_indicator_grid)
+        self.dashboard_card_section.hide()
+        self.dashboard_debt.hide()
+        self.dashboard_personal.show();self.dashboard_receivables.show();self.dashboard_msi.hide()
+        self.dashboard_bar_chart.show();self.dashboard_donut_chart.show()
+        self.dashboard_balance_scope.hide();self.dashboard_scope_note.hide()
+        self.dashboard_credit.hide();self.dashboard_unclassified.hide()
+        self.dashboard_expected.hide();self.dashboard_result_toggle.hide()
+        self.dashboard_privacy.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        self.dashboard_privacy.show()
+        self.dashboard_overdue_people=QLabel()
+        self.dashboard_overdue_people.setWordWrap(True)
+        self.dashboard_person_section.layout().addWidget(self.dashboard_overdue_people)
+        more=QPushButton('Ver conciliación y notas de saldos');more.setCheckable(True)
+        self.dashboard_complete_toggle=more
+        layout.addWidget(more)
+        def show_complete(checked):
+            for widget in (self.dashboard_card_section,self.dashboard_balance_scope,self.dashboard_expected,
+                           self.dashboard_result_toggle):widget.setVisible(checked)
+        more.toggled.connect(show_complete)
+        self.dashboard_summary_toggle.setText('Detalles del cálculo')
+        layout.insertWidget(0, self.dashboard_card_picker)
+        self.dashboard_card_picker.setAccessibleName('Tarjeta para todo el dashboard de Inicio')
+        self.dashboard_card_picker.setToolTip('Filtra todos los importes, descuentos, movimientos y gráficas de Inicio.')
+        self.dashboard_bank_payments.picker.hide()
+        self.dashboard_summary_details.layout().insertWidget(1, self.dashboard_month_accounts)
+        self.dashboard_summary_details.layout().insertWidget(2, self.dashboard_period_note)
+        self.dashboard_discount.setToolTip(self.dashboard_discount.toolTip() + '\nBeneficio personal; no es dinero recibido ni un pago al banco.')
+        layout.addWidget(self.dashboard_summary_toggle)
+        from valenza.gui.personal_payment_view import PersonalPaymentView
+        self.dashboard_personal_account=PersonalPaymentView()
+        self.dashboard_personal_account.card.hide()
+        self.dashboard_personal_account.pdf.clicked.connect(self._export_personal_payment_pdf)
+        layout.insertWidget(layout.indexOf(self.dashboard_summary_toggle),self.dashboard_personal_account)
+        self.dashboard_personal_account.setVisible(self.dashboard_privacy.isChecked())
+        self.dashboard_privacy.toggled.connect(self.dashboard_personal_account.setVisible)
+        self.dashboard_privacy.toggled.connect(self.dashboard_expected.setVisible)
+        self.dashboard_privacy.toggled.connect(self.dashboard_result_toggle.setVisible)
+        from valenza.gui.home_layout import organize_home
+        organize_home(self)
         self._refresh_dashboard()
         return page
 
-    def _refresh_dashboard(self) -> None:
+    def _refresh_dashboard(self, *_) -> None:
         if not hasattr(self, "dashboard_movements"):
             return
         self.dashboard_movements.clear()
@@ -5495,16 +6566,22 @@ class MainWindow(QMainWindow):
                     f"{reference} · {description} · {format_money(cents)}"
                 )
         else:
-            summary = self.repository.dashboard_summary()
-            summary['bank_comparisons'] = self.repository.list_bank_comparisons(as_of=self._forecast_date())
-            self._dashboard_forecast_accounts = summary['bank_comparisons']
+            from valenza.gui.home_card_commitments import dashboard_scope, scoped_comparisons, scoped_shares
+            selected_card = self.dashboard_card_picker.currentData()
+            summary = dashboard_scope(self.repository, selected_card)
+            self.dashboard_bank_payments.refresh(self.repository,self._forecast_date(),selected_card)
+            self.dashboard_personal_account.refresh(self.repository,self._forecast_date())
+            self.dashboard_personal_account.card.setCurrentIndex(self.dashboard_personal_account.card.findData(selected_card))
+            all_accounts = self.repository.list_bank_comparisons(as_of=self._forecast_date())
+            summary['bank_comparisons'] = scoped_comparisons(self.repository, all_accounts, selected_card, self._forecast_date())
+            self._dashboard_forecast_accounts = all_accounts
             home_month = home_month_summary(self.repository, summary['bank_comparisons'], self._forecast_date())
             summary['scheduled_month_cents'] = home_month['msi_month_cents']
             self.dashboard_monthly_installments.setText(
                 f"Suma de cuotas MSI previstas este mes: {format_money(summary['scheduled_month_cents'])}. "
                 f"Periodo {self._forecast_date():%Y-%m}. Incluidas en la deuda total; no se suman otra vez. Previsión según fechas capturadas.")
             monthly_collections = self.repository.collection_monthly_summaries(as_of=self._forecast_date())
-            family_ids = {item['receivable_id'] for item in self.repository.list_collection_items()
+            family_ids = {item['receivable_id'] for item in scoped_shares(self.repository, selected_card)
                           if item['participant_role'] == 'FAMILY'}
             family_msi = [value for key, value in monthly_collections.items()
                           if key in family_ids and value['is_msi']]
@@ -5533,9 +6610,14 @@ class MainWindow(QMainWindow):
                     if column == 0:
                         item.setIcon(brand_icon(comparison["institution_name"], "institution"))
                     self.dashboard_cards.setItem(row, column, item)
-            discount = int(summary['discount_benefit_cents'])
-            personal = int(summary["personal_pending_cents"])
-            receivables = int(summary["receivables_cents"])
+            from valenza.gui.personal_payment import personal_payment
+            owner_payment = personal_payment(self.repository,self._forecast_date(),selected_card)
+            from valenza.gui.home_discounts import home_discounts
+            self._dashboard_discount_summary = home_discounts(self.repository,self._forecast_date(),selected_card)
+            discount = self._dashboard_discount_summary['current_cents']
+            personal = owner_payment['current_cents']
+            net_pending = personal
+            receivables = sum(monthly_collections[key]['current_cents'] for key in family_ids)
             debt = home_month['current_cents']
             credit = int(summary["credit_cents"])
             self.dashboard_credit.setText(
@@ -5561,9 +6643,16 @@ class MainWindow(QMainWindow):
         self.dashboard_debt.findChild(QLabel, "summaryAmount").setText(format_money(debt))
         self.dashboard_month_commitments = debt
         self.dashboard_discount.findChild(QLabel, 'summaryAmount').setText(format_money(discount))
+        if self.repository:
+            self.dashboard_discount_month.setText('Corte de '+self._forecast_date().strftime('%m/%Y')+'; ahorro completo reconocido una sola vez.')
+            self.dashboard_discount.setToolTip('Suma completa de los descuentos de pedidos activos del corte seleccionado, para la tarjeta elegida. '
+                'Incluye todos los descuentos del PDF. En MSI el ahorro se reconoce completo una sola vez en el corte de la compra; las cuotas conservan su importe neto. '
+                'Sin calendario, se conserva provisionalmente el mes de compra. Los medios sin corte usan la fecha de compra.')
+        else:
+            self.dashboard_discount_month.clear()
         self.dashboard_msi.findChild(QLabel, 'summaryAmount').setText(
-            format_money(sum(c['calculated_cents'] for c in summary['bank_comparisons'])) if self.repository else format_money(debt))
-        self.dashboard_msi.setToolTip('Deuda bancaria total pendiente: incluye las cuotas de todos los meses. No se suma al importe mensual.')
+            format_money(home_month['msi_month_cents']) if self.repository else format_money(debt))
+        self.dashboard_msi.setToolTip('Estas cuotas ya están incluidas en el pendiente entre todos.')
         if not self.repository:
             self.dashboard_donut_chart.set_data([('Mi parte', personal), ('Familiares', receivables)], 'Mi parte')
         months = ('Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio', 'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre')
@@ -5582,10 +6671,11 @@ class MainWindow(QMainWindow):
                     account_lines.append(official_text(official,format_money,compact=True))
             self.dashboard_month_accounts.setText('\n'.join(account_lines))
             self.dashboard_month_accounts.setToolTip('\n\n'.join(a['alias']+'\n'+home_month_text(dict(a,period=home_month['period']),format_money) for a in home_month['accounts']))
-        self.dashboard_net_pending.setText(f'Mi parte pendiente menos descuentos: {format_money(net_pending)} · comparación, sin modificar deudas.')
+        self.dashboard_net_pending.setText(f'Mi parte neta pendiente: {format_money(net_pending)}. Descuentos, devoluciones acreditadas y abonos aplicados una sola vez.')
         self.dashboard_expected.setText(f"Resultado personal previsto {result_label(expected)}: {format_money(abs(expected))} · antes de abonos personales.")
         if not self.dashboard_privacy.isChecked():
             self.dashboard_discount.findChild(QLabel, 'summaryAmount').setText('••••')
+            self.dashboard_discount_month.setText('Descuentos del mes: importes ocultos')
             self.dashboard_expected.setText('Resultado personal previsto: ••••')
             self.dashboard_net_pending.setText('Comparación personal: importes ocultos')
             self.dashboard_result_details.setPlainText('Importes personales ocultos. ' + EXPLANATION)
@@ -5598,17 +6688,74 @@ class MainWindow(QMainWindow):
         self.dashboard_unclassified.setVisible(bool(self.dashboard_unclassified.text()))
         if self.dashboard_result_toggle.isChecked():
             self._show_result_breakdown(True)
+        if self.repository:
+            self._dashboard_all_month_details = self.dashboard_monthly_installments.text()
+            selected = self.dashboard_card_picker.currentData()
+            with QSignalBlocker(self.dashboard_card_picker):
+                self.dashboard_card_picker.clear()
+                self.dashboard_card_picker.addItem('Todas mis tarjetas', None)
+                for instrument in self.repository.list_all_instruments():
+                    if instrument['instrument_type'] in ('CREDIT_CARD', 'CREDIT_LINE'):
+                        self.dashboard_card_picker.addItem(instrument['alias'], instrument['id'])
+                self.dashboard_card_picker.setCurrentIndex(max(0, self.dashboard_card_picker.findData(selected)))
+            self._refresh_dashboard_card_commitments()
         self._refresh_people_dashboard()
         self._refresh_dashboard_calendar()
         self._compact_dashboard_movements()
+        if getattr(self,'_organized_home',False):
+            from valenza.gui.home_layout import refresh_home_context
+            refresh_home_context(self)
         self._reflow_dashboard()
 
+    def _refresh_dashboard_card_commitments(self, *_):
+        if not self.repository:
+            return
+        from valenza.gui.home_card_commitments import card_commitments, commitment_trace
+        selected = self.dashboard_card_picker.currentData()
+        as_of = self._forecast_date()
+        comparisons = self._dashboard_forecast_accounts
+        monthly = card_commitments(self.repository, comparisons, as_of, selected)
+        from valenza.gui.month_settlement import month_balance
+        view = self.dashboard_bank_payments
+        members = {card for row in view.data['rows'] for card in row['members']}
+        balance = month_balance(view.entries, members)
+        self.dashboard_debt.findChild(QLabel, 'summaryAmount').setText(
+            ('Por revisar · ' if balance.review else '') + format_money(balance.pending))
+        self.dashboard_month_commitments = balance.pending
+        self.dashboard_month_balance = balance
+        self.dashboard_msi.findChild(QLabel, 'summaryAmount').setText(format_money(balance.installments))
+        lines = []
+        history = self.repository.list_bank_reconciliation_history()
+        for row in view.data['rows']:
+            part = month_balance(view.entries, row['members'])
+            status = format_money(part.pending) if part.pending else part.action(row['members']).label
+            lines.append(f"{row['alias']}: {status}")
+            account = next(a for a in comparisons if a['account_id'] == row['account_id'])
+            official = official_period_query(history, account, monthly['period'])
+            if official:
+                scope = 'Cuenta agrupada (no exclusiva de esta tarjeta)' if selected and len(account['members']) > 1 else 'Banco'
+                lines.append(scope + ' · solo referencia · ' + official_text(official, format_money, compact=True))
+        self.dashboard_month_accounts.setText('\n'.join(lines) or 'Sin compromisos registrados en esta tarjeta.')
+        self.dashboard_month_accounts.setToolTip('Incluye tu parte y la de cada familiar una sola vez.')
+        self.dashboard_monthly_installments.setText(
+            'Registro bancario opcional · los abonos de personas se muestran arriba.\n' +
+            (self._dashboard_all_month_details if selected is None else
+             'Tarjeta: ' + self.dashboard_card_picker.currentText() + '\n' + home_month_text(monthly, format_money)) + '\n'
+            + commitment_trace(self.repository, comparisons, as_of, selected))
+
     def _refresh_people_dashboard(self):
+        from valenza.gui.home_card_commitments import scoped_shares
+        instrument_id = self.dashboard_card_picker.currentData()
+        recipient = self.pdf_person.currentData()
         selected = self._table_id(self.dashboard_people,5)
         people = self.repository.people_debt_summary() if self.repository else []
+        from valenza.gui.family_month_account import account_entries
+        month_entries=account_entries(self.repository,self._forecast_date(),instrument_id) if self.repository else []
+        from valenza.gui.personal_payment import personal_payment,payment_text
+        owner_month=personal_payment(self.repository,self._forecast_date(),instrument_id) if self.repository else None
         msi_by_person = {}
         if self.repository:
-            shares = self.repository.list_collection_items()
+            shares = scoped_shares(self.repository,instrument_id)
             periods = self.repository.collection_monthly_summaries(as_of=self._forecast_date())
             for share in shares:
                 buckets = periods[share['receivable_id']]
@@ -5619,7 +6766,7 @@ class MainWindow(QMainWindow):
             chart_people = sorted(people, key=lambda person: not person['is_owner'])
             chart_period = self._forecast_date().strftime('%Y-%m')
             from valenza.gui.home_people_month import people_month_breakdown
-            chart_breakdown = people_month_breakdown(self.repository, self._forecast_date())
+            chart_breakdown = people_month_breakdown(self.repository, self._forecast_date(),instrument_id)
             self._dashboard_chart_breakdown = chart_breakdown
             person_month = chart_breakdown['amounts']
             chart_values = [(('Mi parte · ' if p['is_owner'] else '') + p['name'], person_month.get(p['id'], 0))
@@ -5635,7 +6782,7 @@ class MainWindow(QMainWindow):
                 self.dashboard_donut_chart.total.setText(self.dashboard_donut_chart.total.text()
                                                        + '\nImporte incompleto: hay fechas o calendarios por revisar.')
             self.dashboard_donut_chart.setToolTip(
-                'Compras normales pendientes hasta el mes seleccionado y solo las cuotas MSI de ese mes, después de abonos. '
+                'Compras y cuotas MSI del corte del mes seleccionado, después de abonos. '
                 'No incluye compras posteriores ni MSI futuros o anteriores. Usa saldos actuales; no reconstruye saldos históricos. '
                 'No es el pago solicitado por el banco.\n'
                 + '\n'.join(chart_breakdown['warnings']) + '\n'
@@ -5652,15 +6799,31 @@ class MainWindow(QMainWindow):
             self.dashboard_people.setRowCount(0)
             for person in people:
                 row = self.dashboard_people.rowCount(); self.dashboard_people.insertRow(row)
-                values = [person['name']+(' (Yo)' if person['is_owner'] else ''),format_money(person['remaining_cents']),
-                    format_money(person['paid_cents']),format_money(person['subscription_forecast_cents']),
-                    format_money(person['next_msi_cents']),person['id']]
+                assigned=[e for e in month_entries if e['user_id']==person['id']]
+                values = [person['name']+(' (Yo)' if person['is_owner'] and person['name'].strip().casefold()!='yo' else ''),
+                    format_money(sum(e['monthly']['current_cents'] for e in assigned)),
+                    format_money(sum(e.get('month_paid_cents',0) for e in assigned)),
+                    format_money(sum(e['monthly']['overdue_cents'] for e in assigned)),
+                    format_money(sum(e['monthly']['future_cents'] for e in assigned)),person['id']]
+                if (not person['is_owner'] and
+                    sum(e.get('month_assigned_cents',0) for e in assigned)>0 and
+                    all(e['monthly']['current_cents']<=0 and not e['monthly']['undated_cents']
+                        and not e['monthly'].get('undistributed_cents',0) for e in assigned)):
+                    values[1]='Saldado'
+                if person['is_owner'] and owner_month:
+                    values[1]=payment_text(None) if owner_month['month_cents'] is None else format_money(owner_month['month_cents'])
+                    values[3]=format_money(owner_month['overdue_cents'])
+                    values[4]=format_money(owner_month['future_cents'])
+                elif any(e['monthly']['undated_cents'] or e['monthly'].get('undistributed_cents',0) for e in assigned):
+                    values[1]='Por revisar'
                 buckets = msi_by_person.get(person['id'], {})
-                values[4] = ' · '.join(label+' '+format_money(buckets.get(key,0)) for label,key in
-                    (('V','overdue_cents'),('M','current_cents'),('F','future_cents')))
                 for column,value in enumerate(values):
                     item = QTableWidgetItem(str(value)); item.setToolTip(str(value))
-                    if column == 4:
+                    if column==1 and value=='Saldado':
+                        item.setToolTip('Saldado este mes para la tarjeta y el mes seleccionados.')
+                    if person['is_owner'] and column in (1,3,4):
+                        item.setToolTip(str(value)+' · Cuotas netas de tu parte; un importe negativo es a favor. El precio original y los descuentos se detallan por separado.')
+                    if column == 4 and not person['is_owner']:
                         item.setToolTip('MSI pendientes por mes seleccionado: vencidos / actuales / futuros.\n'+str(value)
                             +'\nSin fecha: '+format_money(buckets.get('undated_cents',0))+'. No se suman al pendiente otra vez.')
                     if column in (1, 2, 3, 4):
@@ -5677,6 +6840,17 @@ class MainWindow(QMainWindow):
         own = sum(p['remaining_cents'] for p in people if p['is_owner'])
         family = sum(p['remaining_cents'] for p in people if not p['is_owner'])
         self.dashboard_people_total.setText(f'Mi pendiente: {format_money(own)} · Otras personas: {format_money(family)} · Total registrado: {format_money(own+family)}. Previsiones excluidas del total.')
+        self.dashboard_people_total.setText('Falta cobrar este mes: '+format_money(sum(e['monthly']['current_cents'] for e in month_entries if e['participant_role']=='FAMILY')))
+        if any(e['participant_role']=='FAMILY' and (e['monthly']['undated_cents'] or e['monthly'].get('undistributed_cents',0)) for e in month_entries):
+            self.dashboard_people_total.setText(self.dashboard_people_total.text().replace('Falta cobrar','Identificado por cobrar')+' · Hay importes por revisar.')
+        previous={}
+        for entry in month_entries:
+            if entry['participant_role']!='FAMILY':continue
+            for period,amount in entry['previous_months'].items():
+                key=(entry['user_name'],period);previous[key]=previous.get(key,0)+amount
+        if hasattr(self,'dashboard_overdue_people'):
+            self.dashboard_overdue_people.setText('Pendientes de meses anteriores\n'+'\n'.join(
+                name+' · '+period+': '+format_money(amount) for (name,period),amount in sorted(previous.items())) if previous else 'Sin pendientes de meses anteriores.')
         for column in range(1, 5):
             metrics = self.dashboard_people.fontMetrics()
             width = metrics.horizontalAdvance(self.dashboard_people.horizontalHeaderItem(column).text()) + 24
@@ -5685,19 +6859,35 @@ class MainWindow(QMainWindow):
                 width = max(width, metrics.horizontalAdvance(item.text().removesuffix(' MXN')) + 20)
             self.dashboard_people.setColumnWidth(column, width)
         self._fit_dashboard_table(self.dashboard_people)
-        self._show_person_statement()
+        self.dashboard_people_rows.refresh()
+        with QSignalBlocker(self.pdf_person):
+            self.pdf_person.clear()
+            for person in self.repository.list_people() if self.repository else []:
+                name = person['name']
+                if person['is_owner'] and name.strip().casefold() != 'yo':
+                    name += ' (Yo)'
+                if not person['active']:
+                    name += ' (inactiva)'
+                self.pdf_person.addItem(name, person['id'])
+            index = self.pdf_person.findData(recipient or self._table_id(self.dashboard_people, 5))
+            self.pdf_person.setCurrentIndex(max(0, index))
+        self._update_pdf_recipient()
+        self._show_person_statement(sync_recipient=False)
         if self.dashboard_person_toggle.isChecked():
-            self.dashboard_person_details.set_data(people, self.repository.list_collection_items() if self.repository else [])
+            from valenza.gui.family_month_account import account_entries
+            self.dashboard_person_details.set_data(people, account_entries(self.repository,self._forecast_date(),instrument_id) if self.repository else [])
         planned = self.repository.upcoming_obligations() if self.repository else []
         self.dashboard_upcoming.clear()
+        planned = [i for i in planned if instrument_id is None or i['instrument_id']==instrument_id]
         for item in planned:
             name = next((p['name'] for p in people if p['id']==item['user_id']),item['user_id'])
             self.dashboard_upcoming.addItem(f"{item['due_date'] or 'Fecha por confirmar'} · {name} · {item['description']} · {format_money(item['amount_cents'])}" + (' · incluido en pendiente' if item['included_in_pending'] else ' · previsto, sin cargo'))
-        self.dashboard_upcoming.setVisible(bool(planned))
-        bank_installments = self.repository.upcoming_bank_installments() if self.repository else []
-        for item in bank_installments:
-            self.dashboard_upcoming.addItem(f"{item['due_date'] or 'Fecha por confirmar'} · Banco: {item['alias']} · {item['merchant']} · cuota {item['number']} · {format_money(item['amount_cents'])} · desglose de tarjeta, no nuevo cargo")
-        self.dashboard_upcoming.setVisible(self.dashboard_calendar_toggle.isChecked() and bool(planned or bank_installments))
+        self.dashboard_upcoming.setVisible(self.dashboard_calendar_toggle.isChecked() and bool(planned))
+        self._pending_installments = {}
+        for item in planned:
+            if item['kind'] == 'MSI':
+                key = item['installment_id']
+                self._pending_installments[key] = self._pending_installments.get(key, 0) + item['amount_cents']
 
     @staticmethod
     def _fit_dashboard_table(table):
@@ -5715,10 +6905,10 @@ class MainWindow(QMainWindow):
         count = self.dashboard_movements.count()
         expanded = self.dashboard_movements_toggle.isChecked()
         for row in range(count):
-            self.dashboard_movements.item(row).setHidden(not expanded and row >= 5)
-        visible = min(count, 10 if expanded else 5)
+            self.dashboard_movements.item(row).setHidden(not expanded and row >= 3)
+        visible = min(count, 10 if expanded else 3)
         self.dashboard_movements.setFixedHeight(max(36, visible * max(24, self.dashboard_movements.sizeHintForRow(0)) + 6))
-        self.dashboard_movements_toggle.setVisible(count > 5)
+        self.dashboard_movements_toggle.setVisible(count > 3)
 
     def _refresh_dashboard_calendar(self, *_):
         if not hasattr(self, 'dashboard_calendar_grid'):
@@ -5729,15 +6919,20 @@ class MainWindow(QMainWindow):
             item.widget().deleteLater()
         self.dashboard_calendar_cards = []
         accounts = getattr(self, '_dashboard_forecast_accounts', []) if self.repository else []
+        selected_card = self.dashboard_card_picker.currentData()
         entries = [dict(e,alias=a['alias'],requires_review=not e['confirmed'])
-                   for a in accounts for e in a['monthly_forecast']['entries'] if e['kind']=='MSI']
+                   for a in accounts for e in a['monthly_forecast']['entries'] if e['kind']=='MSI'
+                   and (selected_card is None or e['instrument_id']==selected_card)]
+        for entry in entries:
+            entry['remaining_cents'] = self._pending_installments.get(entry['installment_id'], 0)
+        self._people_calendar_entries = entries
         today = self._forecast_date()
         periods = {}
         for offset in range(3):
             index = today.year * 12 + today.month - 1 + offset
             periods[f'{index // 12:04d}-{index % 12 + 1:02d}'] = []
         for entry in entries:
-            key = str(entry['due_date'])[:7] if entry['due_date'] else 'Sin fecha'
+            key = str(entry['period_date'])[:7] if entry['period_date'] else 'Sin fecha'
             periods.setdefault(key, []).append(entry)
         current = today.strftime('%Y-%m')
         keys = sorted(periods, key=lambda key: (key == 'Sin fecha', key))
@@ -5748,61 +6943,72 @@ class MainWindow(QMainWindow):
             group = periods[key]
             caption = key if key == 'Sin fecha' else f'{month_names[int(key[5:7]) - 1]} {key[:4]}'
             if key == current:
-                caption += ' · actual'
+                caption += ' · elegido'
             elif key == 'Sin fecha':
                 caption = 'Sin fecha · por confirmar'
             elif key < current:
-                caption += ' · anteriores por confirmar' if any(e.get('requires_review') for e in group) else ' · vencidas según calendario'
-            else:
-                caption += ' · futuras'
-            card = self._make_card(caption, format_money(sum(int(e['amount_cents']) for e in group)))
+                caption += ' · anteriores por confirmar' if any(e.get('requires_review') for e in group) else ' · anteriores'
+            pending = sum(e['remaining_cents'] for e in group)
+            card = self._make_card(caption, format_money(pending))
             if key == current:
                 card.setStyleSheet('QFrame#summaryCard { background: #fbe7d5; border: 1px solid #d18a5d; }')
             elif key == 'Sin fecha' or key < current:
                 card.setStyleSheet('QFrame#summaryCard { background: #f7e8e2; border: 1px solid #dab6a5; }')
             else:
-                card.setStyleSheet('QFrame#summaryCard { background: #edf3f4; border: 1px solid #d4e0e4; }')
+                card.setStyleSheet('QFrame#summaryCard { background: #fffcf7; border: 1px solid #e7dfd5; }')
             card.layout().setContentsMargins(6, 4, 6, 4)
-            card.layout().itemAt(0).widget().setText(f'{caption} · {len(group)} cuota(s)')
+            card.layout().itemAt(1).widget().setStyleSheet('font-size: 16px;')
             unconfirmed = any(e.get('requires_review') for e in group)
-            status_note = QLabel('Programado antes de pagos · calendario por confirmar' if unconfirmed else 'Programado antes de pagos' if group else 'Sin cuotas previstas')
+            unpaid = sum(e['remaining_cents'] > 0 for e in group)
+            status = 'Pagado' if group else 'Sin cuotas'
+            if pending:
+                status = '1 cuota pendiente' if unpaid == 1 else f'{unpaid} cuotas pendientes'
+            status_note = QLabel(status + (' · calendario por confirmar' if unconfirmed else ''))
             status_note.setObjectName('secondaryText')
             status_note.setWordWrap(True)
             card.layout().addWidget(status_note)
-            card.setToolTip('\n'.join(f"{e['alias']} · {e['merchant']} · cuota {e['number']} · {format_money(e['amount_cents'])}" + (' · calendario por confirmar' if e.get('requires_review') else '') for e in group) or 'Sin cuotas previstas.')
+            card.setToolTip('\n'.join(f"{e['alias']} · {e['merchant']} · cuota {e['number']} · {format_money(e['remaining_cents'])}" + (' · calendario por confirmar' if e.get('requires_review') else '') for e in group) or 'Sin cuotas previstas.')
             self.dashboard_calendar_cards.append(card)
-        # Restore the original future bars: pending bank installments only,
-        # not the newer Cards forecast of normal purchases and extra charges.
         chart_periods = {}
         for offset in range(3):
             index = today.year*12+today.month-1+offset
             chart_periods[f'{index//12:04d}-{index%12+1:02d}'] = 0
-        for entry in self.repository.upcoming_bank_installments() if self.repository else []:
-            if entry['due_date']:
-                key = entry['due_date'][:7]
-                chart_periods[key] = chart_periods.get(key,0)+entry['amount_cents']
+        for entry in entries:
+            if entry['period_date']:
+                key = entry['period_date'][:7]
+                chart_periods[key] = chart_periods.get(key,0) + entry['remaining_cents']
         chart_keys = [key for key in sorted(chart_periods) if key>=current][:6]
         chart_values = [(key,self.dashboard_month_commitments if key==current else chart_periods[key]) for key in chart_keys]
         self.dashboard_bar_chart.set_data(chart_values, current)
         self.dashboard_bar_chart.setToolTip('Mes seleccionado: mismo pendiente que el indicador principal. Meses futuros: solo MSI pendientes. Usa saldos actuales; no reconstruye saldos históricos.\n' + self.dashboard_bar_chart.toolTip())
-        total = sum(int(e['amount_cents']) for e in entries)
-        self.dashboard_calendar_total.setText(f'MSI programados vigentes: {format_money(total)} · Pendiente conocido actualmente: {format_money(sum(e["remaining_cents"] for e in entries))}. Incluye todos los periodos; no se suma otra vez al mes.')
+        self.dashboard_calendar_total.setText(
+            'MSI pendientes entre todos los meses · ' + format_money(sum(e['remaining_cents'] for e in entries)))
         self._reflow_dashboard()
 
     def _reflow_dashboard(self):
+        if getattr(self,'_organized_home',False):
+            from valenza.gui.home_layout import reflow_home
+            reflow_home(self)
+            return
         if not hasattr(self, 'dashboard_tables_grid'):
             return
         width = self.dashboard_scroll.viewport().width()
         for widget in (self.dashboard_bar_chart, self.dashboard_donut_chart):
             self.dashboard_charts_grid.removeWidget(widget)
-        self.dashboard_charts_grid.addWidget(self.dashboard_bar_chart, 0, 0, 1, 2)
-        self.dashboard_charts_grid.addWidget(self.dashboard_donut_chart, 1, 0, 1, 2)
+        self.dashboard_bank_payments.layout().removeWidget(self.dashboard_bar_chart)
+        if width >= 1000:
+            self.dashboard_bank_payments.layout().addWidget(self.dashboard_bar_chart)
+            self.dashboard_charts_grid.addWidget(self.dashboard_donut_chart, 0, 0, 1, 2)
+        else:
+            self.dashboard_charts_grid.addWidget(self.dashboard_bar_chart, 0, 0, 1, 2)
+            self.dashboard_charts_grid.addWidget(self.dashboard_donut_chart, 1, 0, 1, 2)
         self._reflow_dashboard_header(width)
-        columns = 4 if width >= 1000 else 2 if width >= 560 else 1
-        for index, widget in enumerate((self.dashboard_personal, self.dashboard_receivables, self.dashboard_msi, self.dashboard_discount)):
+        columns = 3 if width >= 1000 else 2 if width >= 400 else 1
+        for index, widget in enumerate((self.dashboard_personal, self.dashboard_receivables, self.dashboard_discount)):
             self.dashboard_indicator_grid.removeWidget(widget)
             self.dashboard_indicator_grid.addWidget(widget, index // columns, index % columns)
-            widget.layout().setContentsMargins(6, 4, 6, 4)
+            widget.layout().setContentsMargins(8, 6, 8, 6)
+            widget.findChild(QLabel, 'summaryAmount').setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         calendar_columns = 3 if width >= 800 else 2 if width >= 560 else 1
         for index, widget in enumerate(self.dashboard_calendar_cards):
             self.dashboard_calendar_grid.removeWidget(widget)
@@ -5810,13 +7016,20 @@ class MainWindow(QMainWindow):
         wide = width >= 1150
         for widget in (self.dashboard_person_toggle, self.dashboard_person_pdf):
             self.dashboard_person_header.removeWidget(widget)
-        self.dashboard_person_header.addWidget(self.dashboard_person_toggle, 0 if width >= 740 else 1, 1 if width >= 740 else 0)
-        self.dashboard_person_header.addWidget(self.dashboard_person_pdf, 0 if width >= 740 else 1, 2 if width >= 740 else 1)
+        self.dashboard_person_header.addWidget(self.dashboard_person_toggle, 1, 0)
+        self.dashboard_person_header.addWidget(self.dashboard_person_pdf, 1, 1)
         self.dashboard_tables_grid.removeWidget(self.dashboard_card_section)
         self.dashboard_tables_grid.removeWidget(self.dashboard_person_section)
-        self.dashboard_tables_grid.addWidget(self.dashboard_card_section, 0, 0)
-        self.dashboard_tables_grid.addWidget(self.dashboard_person_section, 0 if wide else 1, 1 if wide else 0)
-        self.dashboard_tables_grid.setColumnStretch(1, 1 if wide else 0)
+        self.dashboard_tables_grid.removeWidget(self.dashboard_bank_payments)
+        if width >= 1000:
+            self.dashboard_tables_grid.addWidget(self.dashboard_bank_payments, 0, 0)
+            self.dashboard_tables_grid.addWidget(self.dashboard_person_section, 0, 1)
+        else:
+            self.dashboard_tables_grid.addWidget(self.dashboard_bank_payments, 0, 0, 1, 2)
+            self.dashboard_tables_grid.addWidget(self.dashboard_person_section, 1, 0, 1, 2)
+        self.dashboard_tables_grid.addWidget(self.dashboard_card_section, 2, 0, 1, 2)
+        self.dashboard_tables_grid.setColumnStretch(0, 1)
+        self.dashboard_tables_grid.setColumnStretch(1, 1 if width >= 1000 else 0)
 
     def _reflow_dashboard_header(self, viewport_width):
         """Give the action flow its complete row width, rather than its largest button."""
@@ -5845,6 +7058,11 @@ class MainWindow(QMainWindow):
             action_width = available
         actions.setFixedHeight(flow.heightForWidth(max(1, action_width)))
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, 'sidebar_brand'):
+            self.sidebar_brand.setVisible(self.height() >= (670 if self.test_mode else 625))
+
     def eventFilter(self, watched, event):
         if hasattr(self, 'cards_scroll') and watched is self.cards_scroll.viewport() and event.type() == QEvent.Type.Resize:
             self._fit_card_tables()
@@ -5856,6 +7074,8 @@ class MainWindow(QMainWindow):
             self._reflow_manual_information()
         if hasattr(self, 'orders_scroll') and watched is self.orders_scroll.viewport() and event.type() == QEvent.Type.Resize:
             self._reflow_orders()
+        if hasattr(self, 'order_detail_scroll') and watched is self.order_detail_scroll.viewport() and event.type() == QEvent.Type.Resize:
+            self._reflow_orders()
         if hasattr(self, 'dashboard_scroll') and watched is self.dashboard_scroll.viewport() and event.type() == QEvent.Type.Resize:
             self._reflow_dashboard()
         return super().eventFilter(watched, event)
@@ -5863,6 +7083,10 @@ class MainWindow(QMainWindow):
     def _prepare_month_payment(self):
         from valenza.gui.cash_review import CashReviewDialog
         dialog = CashReviewDialog(self.repository, self)
+        if hasattr(self,'dashboard_card_picker'):
+            index=dialog.card.findData(self.dashboard_card_picker.currentData())
+            if index>=0:dialog.card.setCurrentIndex(index)
+        dialog.period.setDate(QDate.fromString(self._forecast_date().strftime('%Y-%m')+'-01','yyyy-MM-dd'))
         if dialog.exec() == QDialog.DialogCode.Accepted:
             instrument_id = dialog.card.currentData()
             self._show_page(self.PAGES.index('Tarjetas'))
@@ -5871,9 +7095,23 @@ class MainWindow(QMainWindow):
                 self.card_instrument.setCurrentIndex(index)
         dialog.deleteLater()
 
-    def _show_person_statement(self):
+    def _export_personal_payment_pdf(self):
+        owner=self.repository.database.connection.execute('SELECT id FROM person WHERE is_owner=1').fetchone()
+        if owner:self._export_family_pdf(owner['id'])
+
+    def _update_pdf_recipient(self):
+        name = self.pdf_person.currentText()
+        self.dashboard_person_pdf.setEnabled(self.pdf_person.currentData() is not None)
+        self.dashboard_person_pdf.setAccessibleName('Generar PDF de ' + name)
+        self.dashboard_person_pdf.setToolTip('Guardar el PDF de ' + name + ' con todas sus tarjetas.')
+        self.pdf_person.setToolTip(name + ' · Elige a quién corresponde el PDF individual.')
+
+    def _show_person_statement(self, sync_recipient=True):
         identity = self._table_id(self.dashboard_people,5)
-        self.dashboard_person_pdf.setEnabled(bool(identity))
+        if sync_recipient and identity:
+            index = self.pdf_person.findData(identity)
+            if index >= 0:
+                self.pdf_person.setCurrentIndex(index)
         label = next((label for label, person_id in getattr(self, '_dashboard_chart_people', {}).items()
                       if person_id == identity), None)
         if label is not None:
@@ -5881,9 +7119,10 @@ class MainWindow(QMainWindow):
 
     def _toggle_person_breakdown(self, checked):
         if checked:
+            from valenza.gui.family_month_account import account_entries
             self.dashboard_person_details.set_data(
                 self.repository.people_debt_summary() if self.repository else [],
-                self.repository.list_collection_items() if self.repository else [])
+                account_entries(self.repository,self._forecast_date(),self.dashboard_card_picker.currentData()) if self.repository else [])
         self.dashboard_person_details.setVisible(checked)
         for column in (3, 4):
             self.dashboard_people.setColumnHidden(column, not checked)
@@ -5958,18 +7197,29 @@ class MainWindow(QMainWindow):
                 return
             page = {'order': 'Pedidos', 'purchase': 'Cobros', 'person': 'Usuarios',
                     'card': 'Tarjetas', 'bank_payment': 'Tarjetas', 'receipt': 'Cobros'}[kind]
-            if kind in ('purchase','receipt'):self._remember_collection_draft()
+            if kind in ('purchase','receipt'):
+                self._remember_collection_draft()
+                self.person_receipt_panel.close_detail()
+                if kind == 'purchase':
+                    self.collection_archive_toggle.setChecked(True)
+                else:
+                    self.history_person.setCurrentIndex(0)
             self.navigation.setCurrentRow(self.PAGES.index(page))
             selected = False
             if kind == 'order':
+                self._clear_order_filters()
                 self.order_filter.setCurrentIndex(self.order_filter.findData('ALL'))
                 self._refresh_orders()
                 selected = self._search_select(self.orders_table, 8, identity)
+                if selected:
+                    self._open_order_detail()
             elif kind == 'person':
                 selected = self._search_select(self.people_table, 0, identity)
             elif kind in ('card', 'bank_payment'):
                 card_id = identity if kind == 'card' else record['instrument_id']
                 selected = self._search_select(self.cards_table, 12, card_id)
+                if selected:
+                    self.cards_scroll.ensureWidgetVisible(self.cards_table)
                 if kind == 'bank_payment' and selected:
                     self.card_panels['payments'][0].setChecked(True)
                     selected = self._search_select(self.card_payment_history, 4, identity)
@@ -6004,6 +7254,8 @@ class MainWindow(QMainWindow):
 
     def _show_page(self, index: int) -> None:
         if 0 <= index < self.pages.count():
+            with QSignalBlocker(self.navigation):
+                self.navigation.setCurrentRow(index)
             self.pages.setCurrentIndex(index)
             self._refresh_visible_data("navigation")
 
@@ -6140,7 +7392,7 @@ class MainWindow(QMainWindow):
         except ValueError:
             amount = 0
         self.record_collection_button.setEnabled(
-            account is not None and 0 < amount <= int(account["remaining_cents"])
+            account is not None and 0 < amount
             and not self._collection_receipt_in_progress
             and not self._consulting_receipt
         )
@@ -6166,16 +7418,30 @@ class MainWindow(QMainWindow):
                                    for i in self.repository.list_installments(str(order["instrument_id"])))
             cancellable = not has_receipts and not has_applications
         self.cancel_order_button.setEnabled(cancellable)
+        self.delete_order_button.setEnabled(order is not None)
         self.edit_concepts_button.setEnabled(order is not None and order['order_status'] == 'ACTIVE')
+        self.edit_title_button.setEnabled(order is not None and order["order_status"] == "ACTIVE")
         self.edit_order_button.setEnabled(order is not None and order["order_status"] == "ACTIVE")
+        self.edit_order_date_button.setEnabled(order is not None and order["order_status"] == "ACTIVE")
         self.msi_button.setEnabled(order is not None and order['order_status']=='ACTIVE')
+        self.settle_order_button.setEnabled(order is not None and order['order_status']=='ACTIVE'
+                                             and self._order_has_credit_instrument(order))
         self.cancel_order_button.setToolTip(
             "Selecciona un pedido activo sin abonos ni pagos aplicados. "
             "Anula primero esos movimientos si necesitas cancelar el pedido."
         )
+        self.delete_order_button.setToolTip(
+            "Elimina definitivamente el pedido, incluso si tiene cuotas MSI o pagos aplicados."
+        )
         person_id = self._selected_person_id()
         person = self.repository.get_person(person_id) if person_id else None
-        self.create_person_button.setEnabled(bool(self.person_name.text().strip()))
+        self.person_mode.setText('Editar a ' + person['name'] if person else 'Nueva persona')
+        self.create_person_button.setVisible(person is None)
+        self.update_person_button.setVisible(person is not None)
+        self.new_person_button.setVisible(person is not None)
+        self.deactivate_person_button.setVisible(bool(person and person['active']))
+        self.reactivate_person_button.setVisible(bool(person and not person['active']))
+        self.create_person_button.setEnabled(person is None and bool(self.person_name.text().strip()))
         self.update_person_button.setEnabled(person is not None and bool(self.person_name.text().strip()))
         self.deactivate_person_button.setEnabled(person is not None and bool(person["active"]))
         self.reactivate_person_button.setEnabled(person is not None and not bool(person["active"]))
@@ -6201,10 +7467,36 @@ class MainWindow(QMainWindow):
                 value = 0
             button.setEnabled(value > 0 and bool(description.text().strip()) and bool(identity))
 
+    def _unsaved_sections(self):
+        sections = []
+        if getattr(self, '_manual_started', False):
+            if (self.order_title.currentText().strip() != self.order_title.itemText(0)
+                    or self.order_merchant.text().strip() or self.order_date.isModified()
+                    or self.order_charged.text().strip() or self.order_first_due_date.isModified()
+                    or any(self.manual_concepts.item(r, 0).text().strip()
+                           or self.manual_concepts.item(r, 1).text().strip() not in ('', '0', '0.00')
+                           for r in range(self.manual_concepts.rowCount()))):
+                sections.append('Pedidos')
+        panel = self.person_receipt_panel
+        panel.sync_draft()
+        if (panel.amount.text().strip() or panel.reference.text().strip()
+                or any(key != panel._draft_key for key in panel._drafts)):
+            sections.append('Cobros')
+        if any(field.isModified() and field.text().strip() for field in (
+                self.bank_query_amount, self.card_payment_amount, self.card_payment_reference,
+                self.admin_card_name, self.admin_institution_name)):
+            sections.append('Tarjetas')
+        if self.person_name.isModified() and self.person_name.text().strip():
+            sections.append('Usuarios')
+        return sections
+
     def closeEvent(self, event) -> None:
-        if self.database is not None and self.database.encrypted and not self.test_mode and getattr(self, '_manual_started', False):
-            dirty = bool(self.order_merchant.text().strip()) or any(self.manual_concepts.item(r, 0).text().strip() for r in range(self.manual_concepts.rowCount()))
-            if dirty and QMessageBox.question(self, 'Captura sin guardar', '¿Cerrar Valenza y descartar la captura sin guardar? Los cambios ya guardados se conservan.', QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+        if getattr(self, '_reading_pdf', False):
+            event.ignore()
+            return
+        if self.database is not None and self.database.encrypted and not self.test_mode:
+            dirty = self._unsaved_sections()
+            if dirty and QMessageBox.question(self, 'Captura sin guardar', 'Hay cambios sin guardar en ' + ', '.join(dirty) + '. ¿Cerrar y descartarlos?', QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
                 event.ignore()
                 return
         if self.database is not None:
@@ -6288,8 +7580,11 @@ def open_database_with_prompt(
         except (DatabaseSecurityError, OSError) as error:
             if database is not None:
                 database.close()
-                database = None
-            dialog.show_error()
+                dialog.show_error('Se abrió la base, pero no se pudo completar la actualización. Revisa el espacio disponible y los permisos para guardar el respaldo.')
+            elif isinstance(error, OSError):
+                dialog.show_error('No se pudo acceder al archivo. Comprueba que esté disponible y tengas permiso para abrirlo.')
+            else:
+                dialog.show_error()
 
 
 if __name__ == "__main__":

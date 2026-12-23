@@ -140,6 +140,14 @@ como `CANCELLED` o la aplicación como `REVERSED`; los importes activos se
 calculan únicamente con aplicaciones `ACTIVE`. Esto permite corregir el
 saldo sin eliminar historial ni crear movimientos compensatorios ficticios.
 
+Además de esa anulación auditable, Pedidos permite eliminar definitivamente
+un pedido y su grupo de recompras. La eliminación transaccional retira el plan
+y las cuotas MSI, devoluciones, repartos, cuentas por cobrar, aplicaciones y
+eventos de auditoría relacionados. También elimina los abonos y pagos
+bancarios vinculados, incluso si estaban aplicados a otros pedidos; las cuotas
+afectadas de pedidos que permanezcan se recalculan. No modifica operaciones
+externas ni borra respaldos o archivos exportados.
+
 Además, la interfaz de Usuarios usa la misma conexión SQLCipher y el mismo
 repositorio para crear, listar, editar y desactivar personas. Cada operación
 de persona escribe su evento de auditoría en la misma transacción.

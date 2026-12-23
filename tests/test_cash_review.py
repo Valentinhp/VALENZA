@@ -1,6 +1,7 @@
 """Partial counting is separate from all bank and receivable ledgers."""
 import copy
 import pytest
+from PySide6.QtCore import QDate
 from test_global_receipts import repo,record
 from valenza.persistence import cash_review as store
 from valenza.gui.cash_review import CashReviewDialog
@@ -14,7 +15,10 @@ def financial(repo):
 def data(repo,amount=12500):
     sources=store.receipt_sources(repo,'card')
     source=next(iter(sources.values()))
+    source_date=next(item['source_date'] for item in repo.list_collection_items()
+                     if item['receivable_id']==source['receivable_id'])
     return dict(format=store.FORMAT,card_id='card',physical_cents=amount,extra_cents=0,
+        review_period=source_date[:7],
         entries=[dict(key=source['key'],fingerprint=source['fingerprint'],amount_cents=amount)])
 
 def test_partial_save_idempotence_history_and_no_financial_changes(repo):
@@ -113,6 +117,7 @@ def test_product_checks_and_partial_do_not_double_count_and_render(repo,tmp_path
         concepts=[dict(description=name,amount_cents=2,allocations={'mama':2,'owner':0}) for name in ('A','B')])
     repo.record_receipt(payment_id='products-cash',receivable_id='order:products:mama',amount_cents=4,received_at='2026-10-12')
     before=financial(repo);dialog=CashReviewDialog(repo)
+    dialog.period.setDate(QDate(2026,10,1))
     for item in dialog.product_marks.values():item.setCheckState(0,Qt.CheckState.Checked)
     row=next(r for r in dialog.rows if r['share']['order_id']=='products')
     row['field'].setText('0.03');dialog.physical.setText('0.03')
@@ -163,6 +168,7 @@ def test_history_and_legacy_cut_are_human_readable_and_never_recount(repo,tmp_pa
 def test_cash_progress_and_breakdown_update_immediately_without_saving(repo):
     record(repo,amount=15000)
     create_application([]);dialog=CashReviewDialog(repo)
+    dialog.period.setDate(QDate(2026,8,1))
     before=financial(repo);changes=repo.database.connection.total_changes
     row=next(r for r in dialog.rows if r['available']==15000)
     dialog.physical.setText('200.00')
@@ -194,8 +200,13 @@ def test_cash_progress_and_breakdown_update_immediately_without_saving(repo):
 
 def test_bulk_and_partial_selection_never_duplicate_or_invent_cash(repo,monkeypatch):
     from PySide6.QtWidgets import QInputDialog
+    for identity,amount in (('cash-december-a',20000),('cash-december-b',10000)):
+        repo.create_order(order_id=identity,ordered_at='2026-12-01',merchant=identity,
+            instrument_id='card',original_cents=amount,charged_cents=amount,discount_cents=0,
+            allocations=({'user_id':'owner','amount_cents':0},{'user_id':'mama','amount_cents':amount}))
     record(repo,amount=25000)
     create_application([]);dialog=CashReviewDialog(repo)
+    dialog.period.setDate(QDate(2026,12,1))
     before=financial(repo);changes=repo.database.connection.total_changes
     dialog.physical.setText('250.00')
     empty=next(row for row in dialog.rows if not row['available'])
@@ -271,6 +282,7 @@ def test_old_cut_resumes_inline_and_saved_changes_survive_reopen(repo,monkeypatc
 
 def test_history_resumes_selected_revision_inline_and_saves_new_revision(repo):
     create_application([]);dialog=CashReviewDialog(repo)
+    dialog.period.setDate(QDate(2026,8,1))
     row=next(r for r in dialog.rows if r['share']['order_id']=='old')
     dialog.physical.setText('100.00');row['field'].setText('20.00');dialog.save_review()
     row['field'].setText('40.00');dialog.save_review()
@@ -289,6 +301,7 @@ def test_independent_count_without_receipts_saves_reopens_and_does_not_pay_anyth
     create_application([])
     before=financial(repo);balances=repo.dashboard_summary()
     dialog=CashReviewDialog(repo)
+    dialog.period.setDate(QDate(2026,8,1))
     row=next(r for r in dialog.rows if r['share']['order_id']=='old')
     assert row['available']==0 and row['field'].isEnabled() and row['checked'].isEnabled()
     dialog.physical.setText('1000.00')

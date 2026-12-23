@@ -4,15 +4,17 @@ import os
 import tempfile
 from pathlib import Path
 from datetime import date
-from PySide6.QtCore import Qt, QSignalBlocker
+from PySide6.QtCore import Qt, QSignalBlocker, QSize, QEvent, QDate
+from PySide6.QtGui import QColor, QBrush, QFontMetrics
 from PySide6.QtWidgets import (QDialog,QVBoxLayout,QHBoxLayout,QLabel,QComboBox,QLineEdit,
-    QPushButton,QTreeWidget,QTreeWidgetItem,QWidget,QFileDialog,QTextEdit,QMessageBox,QProgressBar,QInputDialog,QMenu)
+    QPushButton,QTreeWidget,QTreeWidgetItem,QWidget,QFileDialog,QTextEdit,QMessageBox,QProgressBar,QInputDialog,QMenu,
+    QFrame,QHeaderView,QAbstractItemView,QDateEdit)
 from valenza.persistence import cash_review as store
 from valenza.persistence.database import DATABASE_ERRORS
 from valenza.gui.person_receipts import cents
 from valenza.gui.warm_finance import apply_warm_surface,format_money
 from valenza.gui.preparation_record import load_record,record_total
-from valenza.gui.design_system import FlowLayout
+from valenza.gui.design_system import FlowLayout, WarmScrollArea
 from valenza.gui.cash_review_items import cash_review_items
 
 
@@ -20,17 +22,36 @@ class CashReviewDialog(QDialog):
     def __init__(self, repository, parent=None):
         super().__init__(parent)
         self.repository=repository;self.rows=[];self.revision=0;self.loaded=None;self.dirty=False
-        self.setWindowTitle('Contar y revisar dinero');self.resize(900,650)
+        self.setWindowTitle('Contar y revisar dinero');self.resize(1080,740)
         apply_warm_surface(self,'cashReview')
-        root=QVBoxLayout(self)
-        notice=QLabel('Tu conteo independiente: marca pedidos completos o escribe parciales, aunque no tengan abonos registrados. '
-            'Solo guarda tus cuentas; no registra cobros, pagos a Nu ni cambia deudas.')
+        outer=QVBoxLayout(self);outer.setSpacing(6)
+        self.overview=WarmScrollArea();self.overview.setWidgetResizable(True)
+        self.overview.setFrameShape(QFrame.Shape.NoFrame)
+        self.overview.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        overview_content=QWidget();root=QVBoxLayout(overview_content)
+        root.setContentsMargins(0,0,6,0);root.setSpacing(6)
+        self.overview.setWidget(overview_content);outer.addWidget(self.overview)
+        notice=QLabel('Conteo independiente · No modifica cobros, pagos ni deudas.')
+        notice.setToolTip('Marca pedidos completos o escribe parciales, aunque no tengan abonos registrados. Solo guarda tus cuentas.')
         notice.setWordWrap(True);root.addWidget(notice)
         self.card=QComboBox()
         for i in repository.list_all_instruments():
             if i['instrument_type'] in ('CREDIT_CARD','CREDIT_LINE'):
                 self.card.addItem(i['alias'],i['id'])
-        root.addWidget(self.card)
+        card_line=QHBoxLayout();card_line.addWidget(QLabel('Tarjeta del conteo'));card_line.addWidget(self.card,1)
+        root.addLayout(card_line)
+        month_line=QHBoxLayout()
+        self.period=QDateEdit(QDate.currentDate());self.period.setDisplayFormat('MM/yyyy')
+        self.period.setCalendarPopup(True);self.period.setAccessibleName('Mes del conteo de efectivo')
+        month_line.addWidget(QLabel('Mes del conteo'))
+        self.previous_month=QPushButton('Mes anterior');self.next_month=QPushButton('Mes siguiente')
+        self.previous_month.clicked.connect(lambda:self.period.setDate(self.period.date().addMonths(-1)))
+        self.next_month.clicked.connect(lambda:self.period.setDate(self.period.date().addMonths(1)))
+        month_line.addWidget(self.previous_month);month_line.addWidget(self.period,1);month_line.addWidget(self.next_month)
+        root.addLayout(month_line)
+        self.period.setToolTip('Se usa el mes de corte de la tarjeta. Sin calendario se usa la fecha de compra o la fecha límite de la cuota MSI.')
+        self.period.dateChanged.connect(self.change_period)
+
         amounts=QHBoxLayout()
         self.physical=QLineEdit('0.00');self.physical.setAccessibleName('Dinero físico contado en MXN')
         self.extra=QLineEdit('0.00');self.extra.setAccessibleName('Dinero propio u otro efectivo no incluido en los pedidos de este conteo')
@@ -44,6 +65,7 @@ class CashReviewDialog(QDialog):
         self.progress.setAccessibleName('Avance al identificar el efectivo contado')
         self.progress.setToolTip('Compara lo contado con el dinero físico o el objetivo del corte. Si no indicas dinero físico, muestra el avance frente al total de pedidos.')
         root.addWidget(self.progress)
+        root=outer
         selection_actions=FlowLayout()
         self.mark_all_button=QPushButton('Marcar todo')
         self.mark_selection_button=QPushButton('Marcar selección')
@@ -58,32 +80,73 @@ class CashReviewDialog(QDialog):
             selection_actions.addWidget(button)
         root.addLayout(selection_actions)
         self.tree=QTreeWidget();self.tree.setColumnCount(4)
+        self.tree.setToolTip('Persona → Pedido → Detalles. Escribe el importe en «Mi conteo» del pedido.')
+        self.tree.setMinimumHeight(160)
+        self.tree.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.tree.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.tree.setObjectName('cashCountTree')
+        self.tree.viewport().installEventFilter(self)
+        self.tree.setIndentation(24);self.tree.setWordWrap(True)
+        self.tree.setStyleSheet('''
+            QTreeWidget#cashCountTree { border: 1px solid #dfd4c6; border-radius: 8px; }
+            QTreeWidget#cashCountTree::item { padding: 9px 6px; }
+            QTreeWidget#cashCountTree::item:selected { background: #ead9c5; color: #302b27; }
+            QTreeWidget#cashCountTree QLineEdit { background: #fffaf0; border: 1px solid #b89773;
+                border-radius: 5px; padding: 6px; font-weight: 600; }
+        ''')
         self.tree.setSelectionMode(QTreeWidget.SelectionMode.ExtendedSelection)
         self.tree.itemSelectionChanged.connect(self.update_selection_actions)
-        self.tree.setHeaderLabels(['Persona / pedido / detalle','Importe de referencia','Por cobrar','Mi conteo (MXN)'])
+        self.tree.setHeaderLabels(['Persona y sus pedidos','Referencia (MXN)','Por cobrar','Mi conteo (MXN)'])
+        self.tree.header().setStretchLastSection(False)
+        self.tree.header().setMinimumSectionSize(80)
+        self.tree.header().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        self.tree.header().sectionResized.connect(self.fit_count_row_heights)
         self.tree.headerItem().setToolTip(2,'Solo referencia del registro de deudas: tus marcas no cambian este pendiente.')
         self.tree.setColumnWidth(0,330);root.addWidget(self.tree,1)
         self.error=QLabel();self.error.setWordWrap(True);root.addWidget(self.error)
-        self.status=QLabel();self.status.setWordWrap(True);root.addWidget(self.status)
-        actions=FlowLayout()
-        self.save_button=QPushButton('Guardar corte');self.save_button.clicked.connect(self.save_cut)
+        self.status=QLabel();self.status.setWordWrap(True);overview_content.layout().addWidget(self.status)
+        self.footer=QWidget();actions=FlowLayout(self.footer)
+        root.addWidget(self.footer)
+        self.save_button=QPushButton('Exportar conteo');self.save_button.clicked.connect(self.save_cut)
         self.save_button.setToolTip('Elige dónde guardar un archivo JSON con los importes y todas tus casillas. Cada guardado permite crear otro archivo.')
         self.discard_stale=QPushButton('Revisar marcas desactualizadas');self.discard_stale.clicked.connect(self.clear_stale)
-        self.old_button=QPushButton('Abrir corte');self.old_button.clicked.connect(self.open_old_cut)
+        self.old_button=QPushButton('Abrir conteo');self.old_button.clicked.connect(self.open_old_cut)
         self.old_button.setToolTip('Abre un archivo JSON y recupera sus importes, casillas y avance.')
         self.history_button=QPushButton('Conteos guardados');self.history_button.clicked.connect(self.show_history)
-        self.history_button.setToolTip('Recupera versiones guardadas en esta base de datos. Los archivos JSON se abren con Abrir corte.')
+        self.history_button.setToolTip('Recupera versiones guardadas en esta base de datos. Los archivos JSON se abren con Abrir conteo.')
         self.new_button=QPushButton('Nuevo conteo');self.new_button.clicked.connect(self.new_count)
         self.save_local_button=QPushButton('Guardar en la app');self.save_local_button.clicked.connect(self.save_review)
         self.save_local_button.setToolTip('Guarda una versión que puedes consultar y abrir en Conteos guardados, sin crear un archivo.')
         self.new_button.setToolTip('Empieza desde cero: borra las marcas e importes de esta ventana. Tus archivos guardados se conservan.')
-        close=QPushButton('Cerrar');close.clicked.connect(self.reject)
-        for b in (self.save_button,self.save_local_button,self.discard_stale,self.new_button,self.old_button,self.history_button,close):actions.addWidget(b)
-        root.addLayout(actions)
+        self.close_button=QPushButton('Cerrar');self.close_button.clicked.connect(self.reject)
+        for b in (self.save_button,self.save_local_button,self.new_button,self.old_button,
+                self.history_button,self.discard_stale,self.close_button):actions.addWidget(b)
         self.card.currentIndexChanged.connect(self.change_card)
         self.physical.textChanged.connect(self.recalculate);self.extra.textChanged.connect(self.recalculate)
         self.tree.itemChanged.connect(self.recalculate)
         self.load_card()
+        self.fit_window_layout()
+        self.fit_to_available_screen()
+
+    def change_period(self,*_):
+        if getattr(self,'loading',False) or not hasattr(self,'review_period'):return
+        period=self.period.date().toString('yyyy-MM')
+        if period==self.review_period:return
+        if self.dirty and QMessageBox.question(self,'Conteo sin guardar',
+                'Hay cambios sin guardar. Guarda el conteo antes de cambiar de mes si deseas conservarlos. '+
+                'Cambiar de mes descarta estos cambios. ¿Continuar?',
+                QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:
+            with QSignalBlocker(self.period):self.period.setDate(QDate.fromString(self.review_period+'-01','yyyy-MM-dd'))
+            return
+        saved=next((json.loads(r['new_value']) for r in store.history(self.repository,self.card_id)
+                    if json.loads(r['new_value']).get('review_period')==period),None)
+        data=saved or dict(format=store.FORMAT,card_id=self.card_id,review_period=period,
+            physical_cents=0,extra_cents=0,entries=[],manual_counts=[],checked_products=[])
+        self.load_card(data_override=data)
+        self.dirty=False
+        self.status.setText(('Conteo guardado recuperado para ' if saved else 'Conteo nuevo para ')+period+
+                            '. Se muestran pedidos/compras de contado de este mes y mensualidades MSI con vencimiento este mes.')
 
     def change_card(self,index):
         if self.dirty:
@@ -92,7 +155,10 @@ class CashReviewDialog(QDialog):
             if answer!=QMessageBox.StandardButton.Yes:
                 with QSignalBlocker(self.card):self.card.setCurrentIndex(self.card.findData(self.card_id))
                 return
+        selected_period=self.review_period
         self.load_card()
+        if self.review_period!=selected_period:
+            self.period.setDate(QDate.fromString(selected_period+'-01','yyyy-MM-dd'))
 
     def load_card(self,data_override=None):
         self.loading=True;self.product_marks={}
@@ -103,7 +169,8 @@ class CashReviewDialog(QDialog):
         if data_override is not None:self.loaded=data_override
         data=self.loaded or dict(format=store.FORMAT,card_id=self.card_id,physical_cents=0,extra_cents=0,entries=[])
         self.review_period=data.get('review_period',date.today().strftime('%Y-%m'))
-        self.setWindowTitle('Contar y revisar dinero · MSI de '+self.review_period)
+        with QSignalBlocker(self.period):self.period.setDate(QDate.fromString(self.review_period+'-01','yyyy-MM-dd'))
+        self.setWindowTitle('Contar y revisar dinero · '+self.review_period)
         if data.get('resumed_cut') is not None:
             self.show_old_cut(data['resumed_cut'],saved_data=data)
             self.dirty=data_override is not None
@@ -140,7 +207,9 @@ class CashReviewDialog(QDialog):
             checked.toggled.connect(lambda on,r=row:self.toggle_row(r,on))
             field.textChanged.connect(lambda text,r=row:self.partial_changed(r))
             for source in apps:
-                QTreeWidgetItem(item,[f"Abono {source['received_at']} · {source['payment_id'][:8]}",format_money(source['amount_cents'])])
+                detail=QTreeWidgetItem(item,[f"Abono registrado\n{source['received_at']} · Ref. {source['payment_id'][:8]}",format_money(source['amount_cents'])])
+                detail.setData(0,Qt.ItemDataRole.UserRole+1,'receipt')
+                detail.setToolTip(0,'Abono ya registrado, solo como referencia. No se suma otra vez a tu conteo.')
             if s.get('order_id'):
                 order=self.repository.get_order(s['order_id'])
                 products=(s.get('products',[]) if s.get('is_msi') else
@@ -160,23 +229,128 @@ class CashReviewDialog(QDialog):
                     if isinstance(allocations,list):allocations={a['user_id']:a['amount_cents'] for a in allocations}
                     amount=product['amount_cents'] if s.get('is_msi') else allocations.get(s['user_id'],0)
                     if amount:
-                        product_item=QTreeWidgetItem(item,[product['description']+
-                            (' · parte de esta mensualidad (no suma)' if s.get('is_msi') else ' · participación (no suma al conteo)'),format_money(amount)])
+                        product_item=QTreeWidgetItem(item,['Producto · '+product['description']+'\n'+
+                            ('Parte de esta mensualidad · solo revisión' if s.get('is_msi') else 'Tu participación · solo revisión'),format_money(amount)])
+                        product_item.setData(0,Qt.ItemDataRole.UserRole+1,'product')
                         key=json.dumps([s['receivable_id'],index,product['description'],amount],ensure_ascii=False)
                         self.product_marks[key]=product_item
                         product_item.setFlags(product_item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
                         product_item.setCheckState(0,Qt.CheckState.Checked if key in data.get('checked_products',[]) else Qt.CheckState.Unchecked)
                         product_item.setToolTip(0,'Producto revisado: esta marca no suma dinero. El parcial del pedido controla la contabilización.')
                         for number,quota in enumerate(plan,1):
-                            QTreeWidgetItem(product_item,[f'Mensualidad {number}/{len(plan)} · referencia, no suma',format_money(quota[index]['amount_cents'])])
+                            detail=QTreeWidgetItem(product_item,[f'Mensualidad {number}/{len(plan)} · solo referencia',format_money(quota[index]['amount_cents'])])
+                            detail.setData(0,Qt.ItemDataRole.UserRole+1,'installment')
             item.setExpanded(False)
         for person in people.values():person.setExpanded(True)
+        self.style_count_rows()
         self.loading=False;self.recalculate();self.dirty=data_override is not None
         self.update_selection_actions()
         obsolete=any(s.get('original_receivable_id') in saved for s in shares if s.get('is_msi'))
-        self.status.setText('Los MSI muestran solo las cuotas de '+self.review_period+'. '
+        self.status.setText('Compras y cuotas del corte ('+self.review_period+'). '
             +('Las marcas anteriores del pedido completo siguen en Historial; revisa y marca la cuota del mes.' if obsolete else
               'Revisión recuperada; el historial no se suma.' if self.loaded else 'Guarda para conservar tus marcas.'))
+
+    def style_count_rows(self):
+        """Distinguish ownership, orders and details without changing count data."""
+        with QSignalBlocker(self.tree):
+            for index in range(self.tree.topLevelItemCount()):
+                person=self.tree.topLevelItem(index)
+                person.setText(0,'Persona · '+person.text(0)+f' · {person.childCount()} pedido(s)')
+                person.setFirstColumnSpanned(True)
+                for column in range(4):
+                    person.setBackground(column,QBrush(QColor('#eee3d5')))
+                    font=person.font(column);font.setBold(True);person.setFont(column,font)
+            for row in self.rows:
+                item=row['item'];share=row['share']
+                label=share['source_name']
+                if share.get('order_id'):
+                    order=self.repository.get_order(share['order_id']) or {}
+                    identifier=order.get('order_number') or share['order_id'][:8]
+                    label='Pedido · '+str(identifier)+'\n'+label
+                else:label='Compra · '+label
+                item.setText(0,label)
+                item.setToolTip(0,share['user_name']+'\n'+label)
+                font=item.font(0);font.setBold(True);item.setFont(0,font)
+                for column in (1,2):item.setTextAlignment(column,Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter)
+                row['field'].setAlignment(Qt.AlignmentFlag.AlignRight)
+                row['field'].setMinimumWidth(90)
+                controls=self.tree.itemWidget(item,3)
+                controls.layout().setContentsMargins(5,5,5,5)
+                controls.layout().setSpacing(6)
+                controls.setMinimumHeight(row['field'].sizeHint().height()+10)
+                row['field'].setToolTip('Mi conteo de '+share['user_name']+' · '+share['source_name']+' (MXN)')
+                def style_details(parent):
+                    for child_index in range(parent.childCount()):
+                        child=parent.child(child_index)
+                        kind=child.data(0,Qt.ItemDataRole.UserRole+1)
+                        background='#f0f5f1' if kind=='receipt' else '#f8f1e7' if kind=='product' else '#faf7f2'
+                        foreground='#496353' if kind=='receipt' else '#675747'
+                        for column in range(4):
+                            child.setBackground(column,QBrush(QColor(background)))
+                            child.setForeground(column,QBrush(QColor(foreground)))
+                        font=child.font(1);font.setBold(True);child.setFont(1,font)
+                        # The count editor belongs to the order, never its detail rows.
+                        child.setText(3,'Solo referencia' if kind=='receipt' else 'Solo revisión' if kind=='product' else '')
+                        child.setTextAlignment(3,Qt.AlignmentFlag.AlignCenter)
+                        child.setTextAlignment(1,Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter)
+                        style_details(child)
+                style_details(item)
+        self.fit_count_row_heights()
+
+    def fit_count_row_heights(self,*_):
+        """Embedded editors need their full height even in collapsed order rows."""
+        with QSignalBlocker(self.tree):
+            for row in self.rows:
+                item=row['item'];controls=self.tree.itemWidget(item,3)
+                if controls is None:continue
+                # Reserve room for both the wrapped order label and its editor.
+                width=max(80,self.tree.columnWidth(0)-self.tree.indentation()*2-24)
+                metrics=QFontMetrics(item.font(0))
+                text_height=metrics.boundingRect(0,0,width,10000,
+                    int(Qt.TextFlag.TextWordWrap),item.text(0)).height()
+                item.setSizeHint(3,QSize(0,max(controls.minimumHeight()+8,text_height+20)))
+
+    def fit_window_layout(self):
+        # Keep summary scrollable rather than forcing the footer off the screen.
+        content=self.overview.widget()
+        wanted=content.layout().totalHeightForWidth(max(100,self.overview.viewport().width()))
+        self.overview.setMinimumHeight(80)
+        self.overview.setMaximumHeight(min(max(110,wanted+4),max(110,int(self.height()*.48))))
+        if hasattr(self,'footer'):
+            margins=self.layout().contentsMargins()
+            self.footer.setFixedHeight(self.footer.layout().heightForWidth(max(100,
+                self.width()-margins.left()-margins.right())))
+        width=max(400,self.tree.viewport().width())
+        count_width=max(155,self.tree.fontMetrics().horizontalAdvance('999,999.99')+65)
+        reference_width=max(140,self.tree.fontMetrics().horizontalAdvance('$999,999.99 MXN')+20)
+        pending_width=reference_width
+        name_width=max(180,width-count_width-reference_width-pending_width)
+        for column,value in enumerate((name_width,reference_width,pending_width,count_width)):
+            self.tree.setColumnWidth(column,value)
+        self.fit_count_row_heights()
+
+    def fit_to_available_screen(self,available=None):
+        """Fit the decorated window inside the monitor's usable logical pixels."""
+        if self.isMaximized():return
+        if available is None:
+            screen=self.screen()
+            if screen is None:return
+            available=screen.availableGeometry()
+        frame=self.frameGeometry()
+        border_width=max(16,frame.width()-self.width())
+        border_height=max(48,frame.height()-self.height())
+        self.setMaximumSize(max(self.minimumWidth(),available.width()-border_width-16),
+            max(self.minimumHeight(),available.height()-border_height-16))
+        self.resize(min(self.width(),available.width()-border_width-16),
+            min(self.height(),available.height()-border_height-16))
+        frame=self.frameGeometry()
+        x=max(available.left()+8,min(frame.left(),available.right()-frame.width()-7))
+        y=max(available.top()+8,min(frame.top(),available.bottom()-frame.height()-7))
+        self.move(x,y)
+
+    def showEvent(self,event):
+        super().showEvent(event)
+        self.fit_to_available_screen()
 
     def partial_changed(self,row,manual=True):
         if manual:row['selection_mode']='PARTIAL'
@@ -285,19 +459,20 @@ class CashReviewDialog(QDialog):
             self.progress.setValue(0);self.progress.setFormat('Revisa los importes');self.progress.setEnabled(False)
             self.error.setText(str(e));self.save_button.setEnabled(False)
         self.discard_stale.setVisible(bool(self.stale))
+        self.fit_window_layout()
 
     def save_review(self):
         try:
             if self.stale:raise ValueError('Revisa las marcas desactualizadas.')
             self.revision=store.save(self.repository,self.snapshot(),self.revision)
-            self.loaded=self.snapshot();self.dirty=False;self.status.setText('Conteo guardado en esta app. Puedes consultarlo y abrirlo en Conteos guardados. Para crear un JSON usa Guardar corte.')
+            self.loaded=self.snapshot();self.dirty=False;self.status.setText('Conteo guardado en esta app. Puedes consultarlo y abrirlo en Conteos guardados. Para crear un JSON usa Exportar conteo.')
         except (ValueError,*DATABASE_ERRORS) as e:self.error.setText(str(e))
 
     def save_cut(self):
         try:
             if self.stale:raise ValueError('Revisa las marcas desactualizadas.')
             data=self.snapshot()
-            path,_=QFileDialog.getSaveFileName(self,'Guardar corte',
+            path,_=QFileDialog.getSaveFileName(self,'Exportar conteo',
                 'corte-'+date.today().isoformat()+'.json','Corte (*.json)')
             if not path:return
             if not path.lower().endswith('.json'):path+='.json'
@@ -312,7 +487,7 @@ class CashReviewDialog(QDialog):
             finally:
                 if temporary and os.path.exists(temporary):os.unlink(temporary)
             self.loaded=data;self.dirty=False
-            self.status.setText('Corte guardado en: '+str(destination.resolve()))
+            self.status.setText('Conteo guardado en: '+str(destination.resolve()))
             try:self.revision=store.save(self.repository,data,self.revision)
             except (ValueError,*DATABASE_ERRORS):
                 self.status.setText(self.status.text()+' · El archivo está guardado; no se pudo crear la copia en esta app.')
@@ -321,16 +496,19 @@ class CashReviewDialog(QDialog):
     def resizeEvent(self,event):
         super().resizeEvent(event)
         if hasattr(self,'tree'):
-            width=self.tree.viewport().width()
-            for column,fraction in ((0,.32),(1,.30),(2,.16)):
-                self.tree.setColumnWidth(column,int(width*fraction))
+            self.fit_window_layout()
+
+    def eventFilter(self,watched,event):
+        if hasattr(self,'tree') and watched is self.tree.viewport() and event.type()==QEvent.Type.Resize:
+            self.fit_window_layout()
+        return super().eventFilter(watched,event)
 
     def new_count(self):
         if QMessageBox.question(self,'Nuevo conteo','¿Desmarcar el conteo actual? El historial guardado se conserva y no cambia ningún abono ni pago.',
             QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)!=QMessageBox.StandardButton.Yes:return
         self.load_card(data_override=dict(format=store.FORMAT,card_id=self.card_id,
-            review_period=date.today().strftime('%Y-%m'),physical_cents=0,extra_cents=0,entries=[],manual_counts=[],checked_products=[]))
-        self.status.setText('Conteo nuevo: importes y casillas en cero. Usa Guardar corte para crear su archivo JSON.')
+            review_period=self.review_period,physical_cents=0,extra_cents=0,entries=[],manual_counts=[],checked_products=[]))
+        self.status.setText('Conteo nuevo: importes y casillas en cero. Usa Exportar conteo para crear su archivo JSON.')
 
     def clear_stale(self):
         if QMessageBox.question(self,'Revisar cambios','¿Retirar las marcas de abonos que cambiaron? El historial anterior se conserva.',
@@ -374,7 +552,7 @@ class CashReviewDialog(QDialog):
         self.history_dialog.show()
 
     def open_old_cut(self):
-        path,_=QFileDialog.getOpenFileName(self,'Abrir corte','','Corte (*.json)')
+        path,_=QFileDialog.getOpenFileName(self,'Abrir conteo','','Corte (*.json)')
         if not path:return
         try:
             if Path(path).stat().st_size>10_000_000:raise ValueError('El archivo del corte es demasiado grande.')
@@ -384,7 +562,7 @@ class CashReviewDialog(QDialog):
             else:
                 self.show_old_cut(load_record(path))
             self.dirty=False
-            self.status.setText('Corte abierto: '+str(path)+' · Continúa el conteo y usa Guardar corte para crear un archivo con los cambios.')
+            self.status.setText('Conteo abierto: '+str(path)+' · Continúa el conteo y usa Exportar conteo para crear un archivo con los cambios.')
         except (OSError,ValueError,KeyError,TypeError) as e:self.error.setText(str(e))
 
     def show_old_cut(self,record,saved_data=None):
@@ -414,6 +592,7 @@ class CashReviewDialog(QDialog):
         with QSignalBlocker(self.card):self.card.setCurrentIndex(index)
         self.card_id=record['card_id'];self.revision,_=store.latest(self.repository,self.card_id)
         self.review_period=record['date'][:7]
+        with QSignalBlocker(self.period):self.period.setDate(QDate.fromString(self.review_period+'-01','yyyy-MM-dd'))
         self.setWindowTitle('Contar y revisar dinero · Corte '+self.review_period)
         self.resumed_cut=record;self.stale=[];self.product_marks={}
         self.tree.clear();self.rows=[]
@@ -446,6 +625,8 @@ class CashReviewDialog(QDialog):
                 products=share.get('products',[])
                 name=products[number]['description'] if products else f'Aportación {number+1}'
                 child=QTreeWidgetItem(item,[name,format_money(contribution['amount_cents'])])
+                child.setText(0,'Producto / aportación · '+name+'\nMarca de revisión · no suma al conteo')
+                child.setData(0,Qt.ItemDataRole.UserRole+1,'product')
                 key=json.dumps(['cut',share['receivable_id'],number])
                 self.product_marks[key]=child
                 child.setFlags(child.flags() | Qt.ItemFlag.ItemIsUserCheckable)
@@ -454,6 +635,7 @@ class CashReviewDialog(QDialog):
                 child.setToolTip(0,'Marca de revisión; el importe de Mi conteo controla el total, sin sumarlo dos veces.')
             item.setExpanded(True)
         for person in people.values():person.setExpanded(True)
+        self.style_count_rows()
         self.loading=False;self.recalculate();self.update_selection_actions()
         self.status.setText('Retomando '+record['name']+' · '+record['date']+'. '+
             ('Los MSI completos se separaron por mensualidad; revisa sus marcas. El corte original no se modificó.' if converted else

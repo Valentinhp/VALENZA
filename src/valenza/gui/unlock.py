@@ -134,8 +134,8 @@ QDialog#warmUnlock QLabel#unlockError { background: #f7e9de; color: #87472f; bor
         self.visibility.setAccessibleName('Ocultar contraseña' if visible else 'Mostrar contraseña')
         self.password.setFocus()
 
-    def show_error(self):
-        self.error.setText('No pudimos abrir tu información. Revisa la contraseña y el acceso al archivo e inténtalo de nuevo.')
+    def show_error(self, message=None):
+        self.error.setText(message or 'No pudimos abrir tu información. Revisa la contraseña y el acceso al archivo e inténtalo de nuevo.')
         self.error.show()
         self.password_frame.setProperty('invalid', True)
         self.password_frame.style().unpolish(self.password_frame)

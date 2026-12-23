@@ -15,10 +15,11 @@ from valenza.gui.people_month_chart import PeopleMonthChart
 
 
 @pytest.fixture(autouse=True)
-def readable_offscreen_font():
+def readable_offscreen_font(repository):
     # Offscreen Qt does not discover Windows fonts consistently. Load the same
     # font as the Home layout tests so geometry does not depend on test order.
     app = create_application([])
+    repository.save_instrument_calendar(calendar_id='chart-calendar',instrument_id='card',effective_from='2026-01-01',closing_day=20,due_day=25)
     font_id = QFontDatabase.addApplicationFont('C:/Windows/Fonts/segoeui.ttf')
     if font_id >= 0:
         app.setFont(QFont(QFontDatabase.applicationFontFamilies(font_id)[0], 10))
@@ -143,8 +144,8 @@ def test_interactive_ring_rows_keyboard_month_controls_and_account_details(repos
         assert window.dashboard_person_toggle.isChecked()
         chart.next.click()
         assert window.dashboard_period_picker.date() == QDate(2026, 11, 1)
-        assert chart.period == '2026-11' and not chart.body.isHidden()
-        assert chart.values == expected  # Unpaid normal purchases carry forward.
+        assert chart.period == '2026-11' and chart.body.isHidden()
+        assert not any(value for _,value in chart.values)  # Previous purchases stay in previous months.
         app.processEvents()
         output = Path('artifacts/people-chart')
         output.mkdir(parents=True, exist_ok=True)
@@ -186,11 +187,11 @@ def test_selected_month_carries_unpaid_normal_orders_but_excludes_future_msi(rep
     try:
         for year, month, expected in [
             (2026, 9, {'Mi parte · Yo': 90000, 'MAMÁ': 0}),
-            (2026, 10, {'Mi parte · Yo': 180000, 'MAMÁ': 130000}),
-            (2026, 11, {'Mi parte · Yo': 180000, 'MAMÁ': 150000}),
-            (2026, 12, {'Mi parte · Yo': 180000, 'MAMÁ': 150000}),
-            (2027, 1, {'Mi parte · Yo': 240000, 'MAMÁ': 150000}),
-            (2027, 2, {'Mi parte · Yo': 200000, 'MAMÁ': 70000}),
+            (2026, 10, {'Mi parte · Yo': 90000, 'MAMÁ': 130000}),
+            (2026, 11, {'Mi parte · Yo': 40000, 'MAMÁ': 80000}),
+            (2026, 12, {'Mi parte · Yo': 40000, 'MAMÁ': 80000}),
+            (2027, 1, {'Mi parte · Yo': 100000, 'MAMÁ': 80000}),
+            (2027, 2, {'Mi parte · Yo': 0, 'MAMÁ': 0}),
         ]:
             window.dashboard_period_picker.setDate(QDate(year, month, 1))
             assert dict(window.dashboard_donut_chart.values) == expected
@@ -252,19 +253,19 @@ def test_chart_matches_current_preparation_with_old_orders_msi_and_partial_recei
     before = tables(repo)
     changes = repo.database.connection.total_changes
     result = people_month_breakdown(repo, date(2026,10,1))
-    assert result['amounts'] == {'owner': 20000, 'mama': 42000}
+    assert result['amounts'] == {'owner': 10000, 'mama': 15000}
     preparation = {}
     for item in preparation_items(repo, 'card', as_of=date(2026,10,1)):
         preparation[item['user_id']] = preparation.get(item['user_id'], 0) + max(0, item['remaining_cents'])
-    assert result['amounts'] == preparation
+    assert preparation == {'owner':20000,'mama':42000}  # Independent count includes old purchases.
     for person, amount in result['amounts'].items():
         assert sum(s['amount_cents'] for s in result['sources'][person]) == amount
     app = create_application([])
     window = MainWindow(database=repo.database, test_mode=True)
     window.dashboard_period_picker.setDate(QDate(2026,10,1))
     chart = window.dashboard_donut_chart
-    assert dict(chart.values) == {'Mi parte · Yo': 20000, 'MAMÁ': 42000}
-    assert 'Compra anterior pendiente' in chart.rows['MAMÁ'].toolTip()
+    assert dict(chart.values) == {'Mi parte · Yo': 10000, 'MAMÁ': 15000}
+    assert 'Compra anterior pendiente' not in chart.rows['MAMÁ'].toolTip()
     assert 'MSI del mes' in chart.rows['MAMÁ'].toolTip()
     assert tables(repo) == before and repo.database.connection.total_changes == changes
     window.close()

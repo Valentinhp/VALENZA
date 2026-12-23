@@ -1,5 +1,48 @@
 # Historial de cambios
 
+## Sin publicar — 2026-12-05
+
+- Inicio permite liquidar con un botón la tarjeta y el mes seleccionados.
+  Registra un pago bancario aplicado a sus cargos y salda los pendientes
+  personales y familiares del periodo dentro de una operación atómica.
+- Los PDFs dejan de aplicar calendarios actuales a compras históricas sin
+  calendario confirmado; esos periodos quedan por confirmar en vez de aparecer
+  dentro del mes actual.
+
+## Sin publicar — 2026-10-29
+
+- Inicio reconoce el ahorro completo por descuentos en el corte de la compra,
+  una sola vez incluso en MSI. Las compras de finales de octubre con corte de
+  noviembre muestran su ahorro en noviembre. Los saldos y pagos se conservan.
+
+- Inicio, Tarjetas y Pedidos se organizan por mes de corte. Una compra del
+  26 de octubre con corte el 23 de noviembre y límite el 3 de diciembre aparece
+  en noviembre. Se conservan vencimientos, importes y pagos guardados.
+- Cuotas, cuentas familiares, desglose personal y aplicaciones bancarias usan
+  el mismo corte. Las consultas anteriores conservan su fotografía original.
+
+
+## Sin publicar — 2026-10-23
+
+- Inicio y Tarjetas comparten vencimientos mensuales y separan atrasos, futuros
+  y saldos sin fecha. Comparación por cuenta con referencia del banco,
+  pendiente calculado, diferencia, pagos aplicados y aportación propia faltante.
+- Aplicaciones bancarias a compras normales, cuotas y otros cargos; corrección
+  de destinos auditada sin borrar el pago real. Identificación del dinero familiar
+  utilizado para evitar contarlo de nuevo como disponible.
+- Compras personales con precio sin descuento y resumen final de compras menos
+  descuentos, seguido de abonos. Beneficio completo en el mes de compra y cuotas
+  familiares con el importe acordado. Desglose coherente en PDF.
+- Sobrantes como saldo a favor, uso posterior sin nuevo ingreso y anticipos a
+  mensualidades específicas, con revalidación y anulación. Transacciones anidadas
+  con savepoints para conservar la atomicidad de aplicaciones y auditoría.
+- Pedidos con filtros por persona, tarjeta, mes de pago y estado, resúmenes que
+  caben en ventanas pequeñas y tabla completa opcional. Pagados conservados.
+- Primera fecha MSI sugerida por calendario en captura e importación, respetando
+  correcciones manuales. Diseño Warm Finance conservado y pantallas simplificadas.
+- Guía de uso: [flujo mensual](docs/GUIA_MENSUAL.md). Validación y decisiones:
+  [revisión de la entrevista](docs/REVISION_MENSUAL_ENTREVISTA.md).
+
 ## Sin publicar — 2026-10-13
 
 - Inicio → Ver desglose reemplaza el estado de cuenta de texto por personas

@@ -48,10 +48,13 @@ def run_tesseract(image_path: Path, *, executable: str = "tesseract") -> str:
         completed = subprocess.run(
             [resolved, str(image_path), "stdout", "--dpi", "300"],
             check=True,
+            timeout=45,
             capture_output=True,
             text=True,
             encoding="utf-8",
         )
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError('La lectura tardó más de 45 segundos. Prueba con una imagen más clara.') from error
     except (OSError, subprocess.SubprocessError) as error:
         raise RuntimeError("Tesseract fallo durante la extraccion local") from error
     return completed.stdout

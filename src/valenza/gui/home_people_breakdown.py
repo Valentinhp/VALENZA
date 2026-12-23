@@ -20,6 +20,24 @@ class OrderAmountsRow(QFrame):
         self.title.setWordWrap(True)
         self.title.setObjectName('orderCaption')
         layout.addWidget(self.title)
+        if 'month_assigned_cents' in entry:
+            monthly = entry['monthly']
+            current = QLabel(f"{entry['month_period']} · Le toca: {format_money(entry['month_assigned_cents'])} · "
+                             f"Abonado: {format_money(entry['month_paid_cents'])} · "
+                             f"Falta: {format_money(monthly['current_cents'])}")
+            current.setWordWrap(True)
+            layout.addWidget(current)
+            for period, amount in sorted(entry['previous_months'].items()):
+                label = QLabel(f'Pendiente anterior · {period}: {format_money(amount)}')
+                label.setWordWrap(True)
+                layout.addWidget(label)
+            extra = QLabel(f"Próximos meses: {format_money(monthly['future_cents'])} · "
+                           f"Sin fecha: {format_money(monthly['undated_cents'])}")
+            extra.setWordWrap(True)
+            layout.addWidget(extra)
+            if monthly.get('undistributed_cents'):
+                outside=QLabel('Fuera del calendario de cuotas: '+format_money(monthly['undistributed_cents']))
+                outside.setWordWrap(True);layout.addWidget(outside)
         date = date_label(str(entry['source_date'])[:10]) if entry.get('source_date') else 'Fecha sin registrar'
         kind = ' · Compra histórica' if entry.get('purchase_id') and not entry.get('order_id') else ''
         status = ' · Liquidado' if entry['remaining_cents'] == 0 else ''
@@ -109,6 +127,12 @@ class PersonOrders(QWidget):
         self.body_layout.setSpacing(2)
         self.body.hide()
         layout.addWidget(self.body)
+        self.cash_credit=QLabel('Recibido: '+format_money(person.get('received_cents',person.get('paid_cents',0)))+
+            ' · Aplicado a compras: '+format_money(person.get('paid_cents',0))+
+            ' · Saldo a favor sin aplicar: '+format_money(person.get('cash_credit_cents',0)))
+        self.cash_credit.setWordWrap(True)
+        self.cash_credit.setVisible(bool(person.get('received_cents',0) or person.get('cash_credit_cents',0)))
+        layout.addWidget(self.cash_credit)
         self.toggle.toggled.connect(self._expand)
 
     def _build(self):

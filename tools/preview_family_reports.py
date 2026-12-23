@@ -21,6 +21,8 @@ def sample_repository():
     repo.add_institution('bank','Banco sintético privado')
     repo.add_instrument('card','bank','Tarjeta sintética privada','CREDIT_CARD')
     repo.add_instrument('wallet','bank','Wallet sintética privada','WALLET_BALANCE')
+    repo.save_instrument_calendar(calendar_id='synthetic-card-calendar',instrument_id='card',
+        effective_from='2026-01-01',closing_day=15,due_day=25)
     draft=parse_receipt((Path(__file__).resolve().parents[1]/'tests/fixtures_synthetic/mp_openpdf.txt').read_text(encoding='utf-8'))
     draft['fingerprint']='synthetic-final-family-report'
     for index,description in enumerate(['Vasos','Bolsas','Globos','Blusa','150 mini animales de resina']):
@@ -43,6 +45,7 @@ def generate_samples(output):
     app=create_application([])
     repo=sample_repository()
     window=MainWindow(database=repo.database)
+    window._forecast_period='2026-10'
     original_dialog=QFileDialog.getSaveFileName
     before=repo.database.connection.total_changes
     try:
@@ -56,7 +59,8 @@ def generate_samples(output):
             with pymupdf.open(destination) as doc:
                 assert doc.metadata['creator']=='Valenza - PDF familiar 2'
             direct=destination.with_suffix('.check.pdf')
-            write_family_pdf(repo.family_statement(user),direct,repository=repo)
+            write_family_pdf(repo.family_statement(user),direct,repository=repo,
+                             personal_as_of=window._forecast_date())
             with pymupdf.open(destination) as actual, pymupdf.open(direct) as expected:
                 assert len(actual)==len(expected)
                 assert all(a.get_pixmap().samples==b.get_pixmap().samples

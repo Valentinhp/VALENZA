@@ -3,6 +3,7 @@ from datetime import date
 from pathlib import Path
 import pytest
 import pymupdf
+from PySide6.QtCore import QDate
 from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import QListWidget
 from valenza.gui.app import MainWindow,create_application,write_family_pdf
@@ -20,6 +21,7 @@ def repo(tmp_path,monkeypatch):
  db=LocalDatabase.open(tmp_path/'global-synthetic.db','synthetic-only');db.migrate();r=FinanceRepository(db)
  r.add_person('owner','Yo sintético',is_owner=True);r.add_person('mama','Mamá sintética')
  r.add_institution('bank','Nu sintético');r.add_instrument('card','bank','Nu sintética','CREDIT_CARD')
+ r.save_instrument_calendar(calendar_id='calendar',instrument_id='card',effective_from='2026-01-01',closing_day=15,due_day=25)
  for identity,amount,ordered in [('old',20000,'2026-08-01'),('new',10000,'2026-09-01'),('msi',30000,'2026-10-01')]:
   r.create_order(order_id=identity,ordered_at=ordered,merchant=f'Pedido sintético {identity}',instrument_id='card',
    original_cents=amount,charged_cents=amount,discount_cents=0,allocations=({'user_id':'mama','amount_cents':amount},{'user_id':'owner','amount_cents':0}),
@@ -53,7 +55,11 @@ def test_one_payment_audit_pdf_and_full_cancellation(repo,tmp_path):
  path=tmp_path/'global.pdf';write_family_pdf(statement,path,repository=repo)
  with pymupdf.open(path) as pdf:
   text=''.join(p.get_text() for p in pdf)
-  assert text.count('$350.00 MXN')==2 # summary + one real transfer, not three rows
+  assert '$350.00 MXN' in text
+  from valenza.gui.pdf_statement import build_statement
+  from valenza.gui.family_pdf import final_concepts
+  projection=build_statement(statement,repo,date(2026,10,23),final_concepts)
+  assert len(projection['receipts'])==1 and projection['receipts'][0]['amount_cents']==35000
   assert '$250.00 MXN' in text
  repo.update_user_payment('global',received_at='2026-10-11',amount_cents=35000,reference='Referencia corregida')
  with pytest.raises(ValueError,match='global'):repo.update_user_payment('global',received_at='2026-10-11',amount_cents=34000)
@@ -108,24 +114,29 @@ def test_visual_manual_preview_and_history(repo):
  w=MainWindow(database=repo.database,test_mode=True);w.resize(round(1360/app.devicePixelRatio()),round(960/app.devicePixelRatio()))
  w.findChild(QListWidget,'navigation').setCurrentRow(3);w.show();app.processEvents()
  panel=w.person_receipt_panel;panel.person.setCurrentIndex(panel.person.findData('mama'))
- assert '$600.00 MXN' in panel.summary.text() and '$400.00 MXN' in panel.summary.text() and '$200.00 MXN' in panel.summary.text()
- panel.received_date.setText('2026-10-12');panel.reference.setText('Transferencia sintética');panel.amount.setText('350.00')
- preview=ReceiptPreview(panel,repo.person_receipt_accounts('mama'),35000);preview.show();app.processEvents()
+ panel.instrument.setCurrentIndex(panel.instrument.findData('card'));panel.period.setDate(QDate(2026,10,1));panel.refresh_summary()
+ assert '$100.00 MXN' in panel.summary.text() and '10/2026' in panel.summary.text()
+ assert panel.month_settlement.text() == 'Marcar todo como pagado'
+ panel.received_date.setText('2026-10-12');panel.reference.setText('Transferencia sintética');panel.amount.setText('100.00')
+ accounts=panel._person_month_accounts('mama')
+ assert len(accounts)==1 and accounts[0]['month_cents']==10000 and sum(accounts[0]['month_targets'].values())==10000
+ preview=ReceiptPreview(panel,accounts,10000,month_scoped=True);preview.show();app.processEvents()
  assert not panel.future.isChecked()
- assert preview.table.item(2,3).text()=='50.00'
+ assert preview.table.rowCount()==1 and preview.table.item(0,3).text()=='100.00'
  output=Path('output/global-receipts')/f'{app.devicePixelRatio():g}';output.mkdir(parents=True,exist_ok=True)
  w.collections_scroll.ensureWidgetVisible(panel);app.processEvents();panel.grab().save(str(output/'cuenta-mama.png'))
  preview.grab().save(str(output/'vista-previa.png'))
- # Manual redistribution, sum preserved, no payment before confirmation.
- preview.table.item(0,3).setText('150.00');preview.table.item(2,3).setText('100.00')
+ # A month-scoped receipt cannot be redirected to another month.
+ preview.table.item(0,3).setText('50.00')
  assert repo.count('user_payment')==0
  preview.commit();assert repo.count('user_payment')==1
  w.collection_history_toggle.setChecked(True);app.processEvents()
  assert w.collection_history.rowCount()==1
  assert 'Abono global' in w.collection_history.item(0,2).text()
- assert w.collection_history.item(0,3).text()=='$350.00 MXN'
+ assert w.collection_history.item(0,3).text()=='$100.00 MXN'
  w.collection_history.parentWidget().grab().save(str(output/'historial.png'))
- assert repo.family_statement('mama')['remaining_cents']==25000
+ assert repo.family_statement('mama')['remaining_cents']==55000
+ assert repo.collection_monthly_summaries(as_of=date(2026,10,1))['order:msi:mama']['current_cents']==5000
  write_family_pdf(repo.family_statement('mama'),output/'mama-sintetica.pdf',repository=repo)
  w.close()
 

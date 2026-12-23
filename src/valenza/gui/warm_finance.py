@@ -309,13 +309,13 @@ QWidget#homeContent { background: #f8f4ee; }
 QWidget#valenzaHome QScrollArea { border: none; background: transparent; }
 QWidget#valenzaHome QLabel { background: transparent; color: #26343c; }
 QWidget#valenzaHome QLabel#pageTitle { font-family: Georgia; font-size: 28px; font-weight: 600; }
-QWidget#valenzaHome QFrame#summaryCard { background: #fffcf7; border: 1px solid #e7dfd5; border-radius: 12px; padding: 6px; }
+QWidget#valenzaHome QFrame#summaryCard { background: #fffcf7; border: 1px solid #e7dfd5; border-radius: 15px; padding: 4px; }
 QWidget#valenzaHome QLabel#summaryAmount { font-size: 22px; font-weight: 600; }
 QWidget#valenzaHome QFrame#monthCommitments { background: qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #d68b5b,stop:1 #a85032); border: none; border-radius: 14px; padding: 10px; }
 QWidget#valenzaHome QFrame#monthCommitments QLabel { color: #fffaf4; }
 QWidget#valenzaHome QFrame#monthCommitments QLabel#summaryAmount { font-size: 30px; }
 QWidget#valenzaHome QLabel#secondaryText { color: #706f66; font-size: 12px; }
-QWidget#valenzaHome QLabel#sectionTitle { color: #292724; font-weight: 600; }
+QWidget#valenzaHome QLabel#sectionTitle { color: #292724; font-size:16px; font-weight: 600; }
 QWidget#valenzaHome QFrame#monthCommitments QLabel#secondaryText { color: #fff3e6; }
 QWidget#valenzaHome QListWidget#recentMovements::item:selected { background: #f4e3d3; }
 """

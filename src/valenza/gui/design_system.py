@@ -8,27 +8,27 @@ COLORS = dict(canvas='#f8f4ee', surface='#fffcf8', text='#292724', muted='#706f6
               border='#ddcfc0', accent='#9b583b', selection='#f0d8c6',
               success='#48705a', warning='#805b27', error='#a75340', disabled='#eeeae4')
 SPACING = (4, 6, 8, 12, 16, 24)
-RADII = dict(control=6, panel=12)
+RADII = dict(control=8, panel=15)
 
 CONTROL_STYLE = """
 QWidget { font-family: 'Segoe UI'; font-size: 14px; color: @text; }
 QMainWindow, QDialog, QMessageBox, QInputDialog { background: @canvas; }
 QLabel { background: transparent; }
 QLabel#pageTitle { font-family: Georgia; font-size: 28px; font-weight: 600; }
-QLabel#sectionTitle { font-weight: 600; color: @accent; }
+QLabel#sectionTitle { font-size: 16px; font-weight: 600; color: @accent; }
 QLabel#secondaryText { color: @muted; font-size: 12px; }
 QLabel#summaryAmount { font-size: 22px; font-weight: 600; }
-QFrame#summaryCard { background: @surface; border: 1px solid @border; border-radius: 12px; padding: 6px; }
+QFrame#summaryCard { background: @surface; border: 1px solid @border; border-radius: 15px; padding: 4px; }
 QLabel#demoBanner, QLabel#securityNotice { padding: 10px; background: #fff3dc; color: @warning; border: 1px solid #e4c586; border-radius: 6px; }
-QPushButton, QToolButton { background: #f3e6d8; border: 1px solid #ead8c8; border-radius: 7px; padding: 5px 12px; min-height: 24px; color: #804728; }
+QPushButton, QToolButton { background: #f3e6d8; border: 1px solid #ead8c8; border-radius: 8px; padding: 5px 10px; min-height: 21px; font-size: 13px; font-weight: 500; color: #804728; }
 QPushButton:hover, QToolButton:hover { background: #eed8c5; }
-QPushButton:pressed, QToolButton:pressed, QToolButton:checked { background: #e8c4aa; }
-QPushButton:focus, QToolButton:focus { border: 2px solid @accent; padding: 4px 11px; }
-QPushButton#primaryAction { background: #a65e3e; color: #fffaf4; border-color: #9b583b; }
+QPushButton:pressed, QToolButton:pressed, QPushButton:checked, QToolButton:checked { background: #e8c4aa; }
+QPushButton:focus, QToolButton:focus { border: 2px solid @accent; padding: 4px 9px; }
+QPushButton#primaryAction { background: #a65e3e; font-weight: 600; color: #fffaf4; border-color: #9b583b; }
 QPushButton#primaryAction:hover { background: #914e33; }
 QPushButton#dangerAction { color: @error; background: #f5e8e1; border-color: #e1c3b7; }
 QPushButton:disabled, QToolButton:disabled, QPushButton#primaryAction:disabled, QPushButton#dangerAction:disabled { background: @disabled; color: #78736b; border-color: @border; }
-QLineEdit, QTextEdit, QPlainTextEdit, QComboBox, QAbstractSpinBox { background: @surface; border: 1px solid @border; border-radius: 6px; padding: 5px 7px; selection-background-color: @selection; selection-color: @text; }
+QLineEdit, QTextEdit, QPlainTextEdit, QComboBox, QAbstractSpinBox { background: @surface; border: 1px solid @border; border-radius: 8px; padding: 5px 7px; selection-background-color: @selection; selection-color: @text; }
 QLineEdit, QComboBox, QAbstractSpinBox { min-height: 24px; }
 QLineEdit:hover, QComboBox:hover, QAbstractSpinBox:hover { border-color: #b99b80; }
 QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QAbstractSpinBox:focus { border-color: @accent; }

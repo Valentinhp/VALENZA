@@ -2,6 +2,7 @@ from datetime import date
 import copy
 import pytest
 from PySide6.QtCore import Qt
+from test_product_refunds import repository
 from test_payment_preparation import prepared_repo,msi_preparation_order,snapshot
 from valenza.gui.cash_review import CashReviewDialog
 from valenza.gui.cash_review_items import cash_review_items
@@ -28,6 +29,30 @@ def test_current_month_msi_reference_and_products_preserve_every_cent(prepared_r
     assert totals=={'owner':5000,'family':5001}
     assert not any(i.get('is_msi') for i in cash_review_items(repo,'card',as_of=date(2026,12,1)))
     assert snapshot(repo)==before and repo.database.connection.total_changes==changes
+
+
+def test_cash_review_filters_cash_orders_and_historical_purchases_by_purchase_month(prepared_repo):
+    repo=prepared_repo
+    msi_preparation_order(repo)
+    repo.create_order(order_id='cash-november',ordered_at='2026-11-02',merchant='Contado de noviembre',
+        instrument_id='card',original_cents=500,charged_cents=500,discount_cents=0,
+        allocations=({'user_id':'owner','amount_cents':0},{'user_id':'family','amount_cents':500}))
+    repo.create_purchase(purchase_id='purchase-december',purchased_at='2026-12-02',
+        merchant='Histórica de diciembre',instrument_id='card',
+        products=({'id':'december-product','description':'Artículo','quantity':1,'unit_price_cents':700},),
+        allocations=({'product_id':'december-product','user_id':'owner','method':'UNITS','basis':1},))
+
+    by_month={month:cash_review_items(repo,'card',as_of=date(2026,month,1))
+              for month in (10,11,12)}
+    for month,items in by_month.items():
+        assert all(item['source_date'][:7]==f'2026-{month:02}'
+                   for item in items if not item.get('is_msi'))
+    assert any(item.get('order_id')=='cash-november' for item in by_month[11])
+    assert not any(item.get('order_id')=='cash-november' for item in by_month[10])
+    assert any(item.get('purchase_id')=='purchase-december' for item in by_month[12])
+    assert not any(item.get('purchase_id')=='purchase-december' for item in by_month[10])
+    assert any(item.get('is_msi') and item['installment_due'][:7]=='2026-10'
+               for item in by_month[10])
 
 
 def test_current_installment_checkbox_and_bulk_never_select_future_principal(prepared_repo,monkeypatch):
@@ -88,7 +113,7 @@ def test_old_whole_msi_cut_is_not_loaded_as_monthly_amount(prepared_repo,monkeyp
     dialog.dirty=False;dialog.close()
 
 
-def test_reopen_keeps_saved_quota_but_new_count_uses_current_month(prepared_repo,monkeypatch):
+def test_reopen_and_new_count_keep_explicitly_selected_month(prepared_repo,monkeypatch):
     import valenza.gui.cash_review as module
     from PySide6.QtWidgets import QMessageBox
     msi_preparation_order(prepared_repo)
@@ -109,9 +134,9 @@ def test_reopen_keeps_saved_quota_but_new_count_uses_current_month(prepared_repo
     before=snapshot(prepared_repo)
     monkeypatch.setattr(QMessageBox,'question',lambda *args:QMessageBox.StandardButton.Yes)
     again.new_count()
-    assert again.review_period=='2026-11'
+    assert again.review_period=='2026-10'
     row=next(r for r in again.rows if r['share'].get('is_msi') and r['share']['user_id']=='family')
-    assert row['share']['receivable_id']!=october_key
+    assert row['share']['receivable_id']==october_key
     assert not row['checked'].isChecked() and row['reference']==1667
     assert snapshot(prepared_repo)==before
     again.dirty=False;again.close()
@@ -141,3 +166,21 @@ def test_old_whole_order_mark_is_not_transferred_to_current_quota(prepared_repo,
     assert 'marcas anteriores' in dialog.status.text()
     assert snapshot(prepared_repo)==before
     dialog.close()
+
+
+def test_cash_reference_follows_cut_and_targeted_receipt(repository):
+    repo = repository
+    repo.save_instrument_calendar(calendar_id='cash-cut', instrument_id='card',
+        effective_from='2026-01-01', closing_day=23, due_day=3)
+    for order, dates in [('single', None), ('plan', ('2026-12-03','2027-01-03'))]:
+        repo.create_order(order_id=order, ordered_at='2026-10-26', merchant=order,
+            instrument_id='card', original_cents=10000, charged_cents=10000, discount_cents=0,
+            allocations=({'user_id':'owner','amount_cents':10000},),
+            **(dict(purchase_mode='MSI', financing_specs=dates) if dates else {}))
+    assert not cash_review_items(repo,'card',as_of=date(2026,10,1))
+    repo.record_order_period_settlement(settlement_id='pay-second', order_id='plan', user_id='owner',
+        period='2026-12', expected_people_cents=5000, bank_amount_cents=0, paid_at='2026-12-01')
+    november = cash_review_items(repo,'card',as_of=date(2026,11,1))
+    assert {item['order_id']:item['remaining_cents'] for item in november} == {'single':10000,'plan':5000}
+    december = cash_review_items(repo,'card',as_of=date(2026,12,1))
+    assert len(december) == 1 and december[0]['remaining_cents'] == 0
