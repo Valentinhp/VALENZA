@@ -17,7 +17,7 @@
 
 **Local primero** · **Datos cifrados** · **Repartos auditables** · **Control financiero claro**
 
-[Características](#caracteristicas) · [Instalación](#instalacion) · [Modelo financiero](#modelo-financiero) · [Seguridad](#seguridad) · [Documentación](#documentacion)
+[Guía rápida](docs/USO_DIARIO.md) · [Características](#caracteristicas) · [Instalación](#instalacion) · [Modelo financiero](#modelo-financiero) · [Seguridad](#seguridad) · [Documentación](#documentacion)
 
 </div>
 
@@ -29,11 +29,25 @@ Cuando una compra incluye productos de varias personas, descuentos, pagos a mese
 
 **Valenza** organiza esas piezas sin confundirlas. Permite saber **qué se compró**, **a quién le corresponde**, **cuánto se cargó realmente a la tarjeta**, **qué dinero ya se recibió** y **qué falta por pagar**.
 
-Su interfaz de escritorio utiliza el lenguaje visual **Warm Finance**, con información agrupada, indicadores legibles y operaciones que requieren confirmación antes de afectar los registros.
+### Primeros pasos
 
-La interfaz comparte el sistema Warm Finance para controles, popups y diálogos. Los servicios e instituciones reconocidos usan recursos locales, incluido **Meli+** en Suscripciones; el reconocimiento no modifica nombres ni datos financieros. Consulta el [alcance del branding y la revisión visual](docs/BRAND_EXPERIENCE.md), incluidas las marcas que emplean distintivos de texto en lugar de logotipos oficiales.
+1. En **Usuarios**, marca **Soy yo** en tu perfil y agrega a quienes comparten gastos contigo.
+2. En **Tarjetas**, registra la cuenta, la fecha de corte y la fecha límite de pago.
+3. En **Pedidos**, elige **Nuevo gasto** o **Importar PDF**. Revisa los importes y a quién corresponde cada parte.
+4. En **Inicio**, selecciona el mes de corte y la tarjeta. **Pendiente entre todos** ya incluye la parte familiar. Evita sumar de nuevo **Por cobrar a familiares**.
+5. En **Cobros**, pulsa **Marcar pagado** junto al nombre de quien cubrió su parte. Para un abono parcial, abre **Ver detalle**.
 
-> **La idea central:** que el dinero recibido de una persona, la deuda bancaria y los beneficios por descuentos nunca se traten como si fueran el mismo movimiento.
+### ¿Cuánto gastamos y cuánto falta pagar?
+
+En **Inicio → Cuentas familiares** puedes elegir entre tres opciones.
+
+| Opción | Qué muestra |
+|---|---|
+| **PDF general** | El reparto de la tarjeta y el corte elegidos, con compras, abonos y pendientes por persona. Selecciona **Todas las tarjetas** para reunirlas en un informe. |
+| **PDF individual** | Elige un nombre en el desplegable, incluido el tuyo. El informe reúne todas las tarjetas de esa persona para el corte elegido. El del titular también muestra descuentos y saldos a favor. |
+| **Gráfica de gastos** | Compara seis meses de corte para todos o para una persona. Usa el filtro de tarjeta de Inicio e indica cuánto subió o bajó el gasto frente al mes anterior. |
+
+Ambos PDF incluyen la gráfica. Si a Luis le corresponde una cuota de $200 y abona $150, la gráfica conserva **$200 de gasto** y el pendiente baja a **$50**. En una compra a meses solo cuenta la cuota asignada a cada corte. Los meses sin registros aparecen en cero.
 
 <a id="caracteristicas"></a>
 
@@ -133,11 +147,11 @@ En el detalle de un pedido puedes **anularlo** conservando su historial o **elim
 
 Inicio abre en el mes actual. El selector **Mes de corte** y sus flechas agrupan los cargos bancarios y los pendientes familiares por el corte de ese mes. La fecha límite de pago se conserva como referencia: una compra del 26 de octubre con corte el 23 de noviembre y límite el 3 de diciembre pertenece a noviembre. Cada compra conserva su calendario: los periodos anteriores se muestran por persona y mes, y las cuotas futuras permanecen separadas. Las vistas completas conservan sus saldos globales y no reconstruyen saldos históricos.
 
-Inicio y Tarjetas comparten el mismo resumen por periodo: **banco pide, Valenza calcula, diferencia, pagado y faltante**. Al registrar un pago desde **Tarjetas**, se abre automáticamente la ventana para elegir qué compra o cuota cubre; también puedes abrirla después desde **Asignar pagos / origen del dinero**. Un pago sin asignar reduce la deuda total, pero requiere indicar qué compra o cuota cubre antes de calcular un pendiente mensual fiable. Las asignaciones pueden corregirse conservando el pago real y su auditoría. Para calcular cuánto falta aportar personalmente, identifica cuánto dinero familiar se utilizó en los pagos existentes.
+**Inicio** y **Tarjetas** muestran el total del corte, lo pagado y lo pendiente entre todas las personas. Si todos cubrieron su parte, incluida la tuya, el mes queda **Pagado**. Usa **Marcar todo como pagado** solo si ya se cubrieron todas las partes que aún aparecen pendientes en esa tarjeta y ese corte.
 
-En **Inicio**, elige una tarjeta y el mes de corte y pulsa **Marcar todo como pagado**. Un clic registra el pago que ya hiciste y salda las cuentas personales y familiares de esa tarjeta y ese corte. Cuando aparece **Pagado**, terminaste. No repitas el pago en Tarjetas ni en Cobros. Si el banco y los cargos registrados no coinciden o hay importes sin identificar, revisa los movimientos en Tarjetas. Valenza funciona sin conexión y no transfiere dinero.
+El **registro bancario es opcional**. Marcar las partes como pagadas no crea un pago al banco ni transfiere dinero. Si también llevas el control bancario, abre **Tarjetas → Ver registro bancario opcional** para comparar el saldo y revisar qué compras cubre cada pago.
 
-En **Cobros**, elige tarjeta y mes. **Marcar pagado** en una fila cubre solo el saldo de esa persona para el corte elegido. **Añadir nota** guarda un recordatorio privado de ese corte, separado de los importes y del PDF. En **Ver detalle** puedes registrar un pago parcial, usar saldo a favor, adelantar una cuota o consultar el historial de esa persona. El botón al final de la lista salda la tarjeta y las cuentas que sigan pendientes en ese mes.
+En **Cobros**, elige tarjeta y mes. **Marcar pagado** en una fila cubre solo el saldo de esa persona para el corte elegido. **Añadir nota** guarda un recordatorio privado de ese corte, separado de los importes y del PDF. En **Ver detalle** puedes registrar un pago parcial, usar saldo a favor, adelantar una cuota o consultar el historial de esa persona. El botón al final de la lista cubre las partes que sigan pendientes en ese mes.
 
 En el detalle de **Pedidos**, **Saldar este pedido · persona y mes** permite elegir un solo pedido, persona y corte. El PDF de Inicio muestra las compras y cuotas del mes de corte seleccionado según el calendario de cada tarjeta.
 
@@ -195,6 +209,14 @@ El comando `valenza-demo --demo` también permite explorar el entorno de demostr
 
 > [!TIP]
 > La opción `--test-database` utiliza una base separada (`valenza-test.db`) e incorpora una identificación visual permanente. **No utilices una base personal para desarrollo o pruebas.**
+
+### Registrar un pedido a mano o desde PDF
+
+El **título** identifica la compra y el **comercio** indica dónde se hizo. Puedes guardar «Regalo de cumpleaños» en «Amazon» y buscarlo por cualquiera de los dos nombres con **Ctrl+K**. Valenza sugiere títulos numerados, recargas y nombres utilizados anteriormente.
+
+- **Nuevo gasto** permite copiar el título a una fila vacía con **Usar título como concepto**. Si varias personas comparten el gasto, pulsa **Dividir**, agrega a los participantes y elige **Dividir por igual** o escribe los importes.
+- **Importar PDF** abre un comprobante a la vez. Comprueba la tarjeta, los productos, los descuentos y las devoluciones. **Ir al campo** te lleva al dato que requiere atención. **Deshacer reparto** recupera las asignaciones anteriores a la última acción «Todo para…».
+- **Ver / editar pedido → Editar título** cambia el nombre de un pedido activo sin modificar el comercio ni el reparto.
 
 ### Importación de documentos
 

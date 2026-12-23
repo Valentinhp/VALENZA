@@ -1,5 +1,12 @@
 # Historial de cambios
 
+## 2026-12-23
+
+- Inicio y Tarjetas muestran el avance del corte. Los pagos por persona determinan cuándo queda pagado el mes. El registro bancario ahora es opcional.
+- Cuentas familiares incorpora un selector de persona, informes PDF general e individual y gráficas de gasto de seis meses.
+- Pedidos separa el título del comercio y permite reutilizar nombres, repartir en partes iguales y localizar campos pendientes.
+- La revisión de PDF permite deshacer la última asignación global. El aviso de lectura se cierra antes de abrir la revisión y se puede cancelar.
+
 ## Sin publicar — 2026-12-05
 
 - Inicio permite liquidar con un botón la tarjeta y el mes seleccionados.

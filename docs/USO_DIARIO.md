@@ -21,6 +21,16 @@ Si tu tarjeta corta el 20 de octubre y el pago vence el 10 de noviembre, elige o
 3. En **Pedidos** usa **Nuevo gasto** o **Importar PDF**. Indica qué compraste y quién paga cada parte. Sin descuento puedes copiar el total al cargo real. Si lo compraste a meses, elige si vas a escribir el total o el valor de una cuota.
 4. Revisa lo que quedó en **Inicio**. En el menú **¿Cómo hago…?** encontrarás accesos directos.
 
+## Cómo guardar un informe
+
+En **Inicio**, elige el mes de corte y abre **Cuentas familiares**.
+
+- Para revisar el reparto completo, elige **Todas las tarjetas** y pulsa **PDF general**. Si eliges una tarjeta, el informe se limita a ella.
+- Para enviarle su cuenta a alguien, selecciona su nombre y pulsa **PDF individual**. Incluye todas sus tarjetas. También puedes elegir tu perfil.
+- Para consultar el gasto sin guardar un archivo, abre **Gráfica de gastos** y elige **Todos** o una persona.
+
+La gráfica muestra seis meses. Los abonos reducen el pendiente y las cuotas pagadas siguen contando como gasto. Antes de compartir el archivo, revisa el nombre y el mes que aparecen en la primera página.
+
 ## Otras tareas
 
 | Quiero… | Dónde hacerlo |
